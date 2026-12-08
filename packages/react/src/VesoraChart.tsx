@@ -2,7 +2,7 @@ import {forwardRef, useEffect, useId, useImperativeHandle, useRef, useState} fro
 import type {ForwardedRef, ReactElement, RefAttributes} from 'react';
 import {figure, resolveTheme, toHTMLAsync} from '@vesora/core/runtime';
 import type {AppendOptions, ExportHTMLOptions, ExportPNGOptions, Figure, HoverEvent, Layer, StreamState, XHoverEvent} from '@vesora/core';
-import {formatValue, prepareData} from './data';
+import {formatValue, lastFiniteOffset, prepareData} from './data';
 import {updateChart} from './chart';
 import {RetainedRows} from './retained-rows';
 import type {ChartInteraction, ChartXInteraction, ChartSeries, VesoraChartHandle, VesoraChartProps} from './types';
@@ -31,6 +31,7 @@ interface Owner<Row extends object> {
   pendingAppends: number;
   appendTail: Promise<void>;
   retainedRows: RetainedRows<Row>;
+  lastFiniteSequence: number;
   empty: boolean;
   rowCount: number;
   pendingPresentation?: Presentation<Row>;
@@ -131,7 +132,7 @@ function Chart<Row extends object>(props: VesoraChartProps<Row>, ref: ForwardedR
   // fresh figure; it never attempts to reopen the one its cleanup closed.
   useEffect(() => {
     const current: Owner<Row> = {figure: figure({height: 300}), layers: new Map(), bands: new Map(), visibility: {}, disposed: false, mounted: false, revision: 0,
-      rows: [], appendEpoch: 0, pendingAppends: 0, appendTail: Promise.resolve(),retainedRows:new RetainedRows<Row>(), empty: true, rowCount: 0};
+      rows: [], appendEpoch: 0, pendingAppends: 0, appendTail: Promise.resolve(),retainedRows:new RetainedRows<Row>(), lastFiniteSequence: -Infinity, empty: true, rowCount: 0};
     owner.current = current;
     setRendering(true);
     setRenderError(null);
@@ -202,15 +203,18 @@ function Chart<Row extends object>(props: VesoraChartProps<Row>, ref: ForwardedR
     current.reportedError = undefined;
     setHover(null); setXHover(null);
     try {
-      const retained=current.configuration?.streaming?current.retainedRows.liveRows():current.rows;
-      const prepared = updateChart(current.figure, current.layers, props, visibility, current.bands, retained);
+      let retained: readonly Row[]|undefined;
+      const retainedRows = () => retained ??= current.configuration?.streaming ? current.retainedRows.liveRows() : current.rows;
+      const prepared = updateChart(current.figure, current.layers, props, visibility, current.bands, retainedRows);
       if (prepared.dataChanged || prepared.streamingChanged) {
-        const rows = current.configuration?.data === data ? retained : data;
+        const rows = current.configuration?.data === data ? retainedRows() : data;
         current.appendEpoch++;
-        current.rows = props.streaming ? rows.slice(-props.streaming.maxPoints) : rows.slice();
-        current.retainedRows.replace(current.rows,streams(current));
-        setRowCount(current.rowCount=current.rows.length);
-        setEmpty(current.empty=prepared.empty);
+        current.rows = props.streaming ? [] : rows.slice();
+        const states = streams(current), stream = Object.values(states)[0];
+        current.retainedRows.replace(rows, states);
+        current.lastFiniteSequence = stream ? stream.nextSequence - 1 - prepared.finiteOffset : -Infinity;
+        setRowCount(current.rowCount = stream ? stream.retained : props.streaming ? Math.min(rows.length, props.streaming.maxPoints) : rows.length);
+        setEmpty(current.empty = stream ? current.lastFiniteSequence < stream.nextSequence - stream.retained : prepared.empty);
       }
       current.configuration = props;
       current.visibility = visibility;
@@ -266,7 +270,12 @@ function Chart<Row extends object>(props: VesoraChartProps<Row>, ref: ForwardedR
           // Core acceptance is atomic and synchronous. Pin row identities now:
           // frame planning and interaction may happen before rendered readiness.
           const accepted=current.figure.getStreamingState(first.id);
-          if(accepted?.streamId===before.streamId&&accepted.nextSequence!==before.nextSequence){current.retainedRows.append(batchRows,before,streams(current));setRowCount(current.rowCount=accepted.retained);setEmpty(current.empty=!current.retainedRows.someLive(row=>current.configuration!.series.some(item=>Number.isFinite(row[item.key]))));}
+          if (accepted?.streamId === before.streamId && accepted.nextSequence !== before.nextSequence) {
+            current.retainedRows.append(batchRows, before, streams(current));
+            current.lastFiniteSequence = Math.max(current.lastFiniteSequence, accepted.nextSequence - 1 - lastFiniteOffset(prepared.values));
+            setRowCount(current.rowCount = accepted.retained);
+            setEmpty(current.empty = current.lastFiniteSequence < accepted.nextSequence - accepted.retained);
+          }
           await completion;
           if (current.disposed || owner.current !== current || current.appendEpoch !== epoch) throw new Error('The chart data was replaced before this append completed.');
         } finally {

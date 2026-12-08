@@ -3,6 +3,56 @@ import {figure, type Layer} from '@vesora/core';
 import {updateChart} from '../../packages/react/src/chart';
 
 describe('React data updates against the actual shared core', () => {
+  it.each([
+    ['line', 'vertical', 'x'],
+    ['scatter', 'vertical', 'x'],
+    ['bar', 'vertical', 'x'],
+    ['bar', 'horizontal', 'y'],
+  ] as const)('loads categorical %s data after empty startup (%s)', (type, orientation, axis) => {
+    const fig = figure(), layers = new Map<string, Layer>();
+    const rows = [{plan: 'Pro', count: 2, cost: 10}, {plan: 'Free', count: 3, cost: 0}];
+    const props = {type, orientation, xKey: 'plan' as const, series: [{key: 'count' as const}, {key: 'cost' as const}]};
+    try {
+      expect(updateChart(fig, layers, {...props, data: []}).empty).toBe(true);
+      expect(updateChart(fig, layers, {...props, data: rows}).empty).toBe(false);
+      expect([...layers.keys()]).toEqual(['count', 'cost']);
+      const ids = [...layers.values()].map(layer => layer.id);
+      const sources = [...layers.values()].map(layer => layer.spec.data[axis]);
+      for (const source of sources) expect([...fig.registry.get(source).values]).toEqual([0, 1]);
+
+      expect(updateChart(fig, layers, {...props, data: []}).empty).toBe(true);
+      const replacement = [{plan: 'Free', count: 8, cost: 5}, {plan: 'Team', count: 1, cost: 20}];
+      updateChart(fig, layers, {...props, data: replacement});
+      expect(fig.spec.categories?.[`${axis}:main`]).toEqual(['Pro', 'Free', 'Team']);
+      expect([...layers.values()].map(layer => layer.id)).toEqual(ids);
+      expect([...layers.values()].map(layer => layer.spec.data[axis])).toEqual(sources);
+      for (const source of sources) expect([...fig.registry.get(source).values]).toEqual([1, 2]);
+    } finally {fig.close();}
+  });
+
+  it('keeps numeric positions established across an empty replacement', () => {
+    const fig = figure(), layers = new Map<string, Layer>();
+    const props = {type: 'line' as const, xKey: 'x' as const, series: [{key: 'value' as const}]};
+    try {
+      updateChart(fig, layers, {...props, data: [{x: 2, value: 4}]});
+      updateChart(fig, layers, {...props, data: []});
+      const empty = fig.snapshot();
+      expect(() => updateChart(fig, layers, {...props, data: [{x: 'Team', value: 6}]})).toThrow('semantics');
+      expect(fig.snapshot()).toEqual(empty);
+    } finally {fig.close();}
+  });
+
+  it('accepts numeric streaming appends with an empty initial dataset', async () => {
+    const fig = figure(), layers = new Map<string, Layer>();
+    try {
+      updateChart(fig, layers, {type: 'line', xKey: 'x', series: [{key: 'value'}], data: [], streaming: {maxPoints: 2}});
+      const line = layers.get('value')!;
+      await line.appendData({x: [1, 2, 3], y: [4, 5, 6]});
+      expect(fig.getStreamingState(line.id)).toMatchObject({nextSequence: 3, retained: 2});
+      expect([...fig.registry.get(line.spec.data.x).values]).toEqual([2, 3]);
+    } finally {fig.close();}
+  });
+
   it('validates a newly visible streamed line before changing its style or chart theme', async () => {
     const fig = figure(), layers = new Map<string, Layer>();
     const props = {type: 'line' as const, data: [{x: 1, value: 3}, {x: 2, value: 4}], xKey: 'x' as const,

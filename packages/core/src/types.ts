@@ -87,6 +87,8 @@ export interface LayerSpec {
   panelId?: string;
   categorical?: {x?: true; y?: true};
   options?: StatisticalOptions | AdvancedSpecOptions;
+  /** Interval learned from supplied spectrogram times, retained across row eviction. */
+  spectrogramTimeStep?: number;
 }
 export interface ViewSpec {
   projection?:'cartesian'|'parallel'|'ternary';
@@ -191,7 +193,7 @@ export type Selection =
   | LinkedSelection
   | {kind: "points"; layerId: string; panelId?: string; indices: number[]; count: number; truncated: boolean; streamId?: string; revision?: number; sequences?: number[]}
   | {kind: "density"; layerId: string; panelId?: string; bounds: Bounds; count: number; streamId?: string; revision?: number}
-  | {kind: "bars" | "bins" | "boxes"; layerId: string; panelId?: string; indices: number[]; count: number; truncated: boolean};
+  | {kind: "bars" | "bins" | "boxes"; layerId: string; panelId?: string; indices: number[]; count: number; truncated: boolean; bounds?: Bounds; sourceRevision?: number; mode?: "frozen"|"live"; observationGroupsCommitted?: boolean};
 export interface BackendCapabilities {name: string; supports3d: boolean; rasterExport: boolean; vectorExport: boolean}
 export interface StreamingOptions {maxPoints: number}
 /** Runtime metadata is deliberately excluded from static scene serialization. */

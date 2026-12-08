@@ -62,6 +62,24 @@ def test_http_auth_binary_versions_and_shutdown(live_host):
     asyncio.run(scenario())
 
 
+def test_histogram_brush_transport_preserves_complete_raw_membership_and_fences(live_host):
+    host, fig, _ = live_host
+    rows = [f"row-{i}" for i in range(10002)]
+    hist = fig.hist([8] + [1]*10001, bins=[0, 5, 10], cumulative=True, density=True)
+    group = fig.link_observations(dataset_id="spectrum", row_ids=rows, members=[hist])
+    event = {"type": "event", "event": "selection", "revision": host._revision,
+             "payload": {"kind": "bins", "layerId": hist.id, "indices": [0], "count": 1,
+                         "truncated": False, "bounds": {"x": [1, 2], "y": [.1, .5]},
+                         "observationGroupsCommitted": True, "mode": "live"}}
+    host._receive({**event, "revision": -1})
+    host._receive({**event, "payload": {**event["payload"], "mode": "frozen"}})
+    assert not group.query()["active"]
+    host._receive(event)
+    assert group.query()["total"] == 10001
+    assert group.query(offset=10000)["ids"] == [rows[-1]]
+    group.dispose()
+
+
 def test_binary_stream_snapshot_delta_resync_and_frozen_export(live_host):
     host, fig, layer = live_host
     layer.enable_streaming(max_points=3)

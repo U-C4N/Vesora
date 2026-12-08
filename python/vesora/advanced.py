@@ -41,16 +41,20 @@ def _increasing(values: NumericData, name: str) -> None:
         previous = value
 
 
-def regular_cadence(values: Any) -> None:
-    rows = list(values)
-    if len(rows) < 3:
-        return
-    step = rows[1]-rows[0]
-    for i in range(2, len(rows)):
-        expected = rows[i-1]+step
-        tolerance = max(1, abs(expected), abs(rows[i]))*sys.float_info.epsilon*16+abs(step)*1e-9
-        if abs(rows[i]-expected) > tolerance:
-            raise ValueError("Spectrogram time cadence must be regular; represent missing hops with explicit NaN rows")
+def regular_cadence(values: Any, step: float | None = None, previous: float | None = None) -> float | None:
+    for value in values:
+        if previous is not None:
+            if value <= previous:
+                raise ValueError("Spectrogram times must be strictly increasing")
+            if step is None:
+                step = number(value-previous, "Spectrogram time cadence", positive=True)
+            expected = previous+step
+            roundoff = max(abs(expected), abs(value))*sys.float_info.epsilon*16+step*1e-9
+            tolerance = min(step/2, roundoff)
+            if not math.isfinite(expected) or abs(value-expected) > tolerance:
+                raise ValueError("Spectrogram time cadence must be regular; represent missing hops with explicit NaN rows")
+        previous = value
+    return step
 
 
 def _lengths(arrays: dict[str, NumericData]) -> None:
@@ -225,7 +229,7 @@ def validate(kind: str, arrays: dict[str, NumericData], options: dict[str, Any])
                 raise ValueError("Ternary components must match the declared sum; use normalize=True explicitly")
 
 
-def prepare(kind: str, args: tuple[Any, ...], supplied: dict[str, Any]) -> tuple[dict[str, NumericData], dict[str, Any]]:
+def prepare(kind: str, args: tuple[Any, ...], supplied: dict[str, Any], *, time_step: float | None = None) -> tuple[dict[str, NumericData], dict[str, Any], float | None]:
     opts = normalize_options(supplied)
     if kind == "eventTimeline":
         if len(args) != 1 or not isinstance(args[0], (list, tuple)):
@@ -276,7 +280,8 @@ def prepare(kind: str, args: tuple[Any, ...], supplied: dict[str, Any]) -> tuple
         if arrays["z"].shape != (arrays["y"].size, arrays["x"].size):
             raise ValueError("Grid shape must match [y, x]")
         if kind == "spectrogram":
-            regular_cadence(arrays["y"])
+            _increasing(arrays["y"], "time")
+            time_step = regular_cadence(arrays["y"], time_step)
     if kind == "spectrogram" and arrays["y"].size > options["maxRows"]:
         rows, width = arrays["y"].size, arrays["x"].size
         retained = options["maxRows"]
@@ -284,7 +289,7 @@ def prepare(kind: str, args: tuple[Any, ...], supplied: dict[str, Any]) -> tuple
         arrays["z"] = NumericData(arrays["z"].dtype, (retained, width), arrays["z"].tobytes()[-retained * width * arrays["z"].dtype.itemsize:])
         options.update(sequenceStart=rows-retained, sequenceEnd=rows)
     validate(kind, arrays, options)
-    return arrays, options
+    return arrays, options, time_step
 
 
 class AdvancedMethods:

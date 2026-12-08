@@ -315,6 +315,36 @@ print("VESORA_SCIENCE_RESUMED_CLEANED")`,
 peer.close()
 assert peer_widget._vesora_closed and not peer_widget._views
 print("VESORA_SCIENCE_PEER_CLEANED")`,
+      `spectral_fig = vs.subplots(1, 2, title="Spectrogram transfer")
+fixed_line = spectral_fig.panel(0, 0).plot(array("d", range(100_000)), array("d", range(100_000)))
+spectrum = spectral_fig.panel(0, 1).spectrogram([0., 1., 2.], [10., 20.], [[0., 1.], [2., 3.], [4., 5.]], max_rows=3)
+spectral_fig.show()
+await spectral_fig.savefig_async("spectrum-initial.png", timeout=45)
+spectral_widget = spectral_fig._widget
+spectral_send = spectral_widget.send
+spectral_packets = []
+def record_spectral(message, buffers=None):
+    if message.get("type", "").startswith("stream-") and message["type"] != "stream-export":
+        spectral_packets.append((message["type"], sum(map(len, buffers or []))))
+    return spectral_send(message, buffers=buffers)
+spectral_widget.send = record_spectral
+print("VESORA_SPECTRUM_CONNECTED")`,
+      `spectrum.append_rows([3.], [[6., 7.]])
+for attempt in range(200):
+    if spectral_widget._views and all(q.presented_revision == spectral_widget.revision for q in spectral_widget._views.values()):
+        break
+    await asyncio.sleep(.05)
+assert spectral_widget._views and all(q.presented_revision == spectral_widget.revision for q in spectral_widget._views.values())
+assert spectral_packets == [("stream-delta", 24)], spectral_packets
+spectral_widget.send = spectral_send
+spectral_widget.close()
+assert not spectral_widget.buffers and not spectral_widget.snapshot
+spectral_fig.show()
+await spectral_fig.savefig_async("spectrum-reopened.png", timeout=45)
+assert spectral_fig._widget is not spectral_widget
+assert list(spectral_fig._layer_arrays(spectrum._spec())["y"]) == [1., 2., 3.]
+spectral_fig.close()
+print("VESORA_SPECTRUM_REOPENED")`,
     ];
     notebook.cells.push(...scienceCells.map((source,index)=>({cell_type:'code',id:`vesora-science-${index}`,execution_count:null,metadata:{},source,outputs:[]})));
     const savedNotebook = await request.put(notebookURL, { headers, data: { type: 'notebook', format: 'json', content: notebook } });
@@ -322,7 +352,7 @@ print("VESORA_SCIENCE_PEER_CLEANED")`,
     await page.setViewportSize({ width: 1440, height: 1100 });
     await page.goto(`${metadata.url}/lab/tree/vesora-host-test.ipynb?token=${encodeURIComponent(metadata.token)}`);
     const cells = page.locator('.jp-NotebookPanel .jp-CodeCell');
-    await expect(cells).toHaveCount(20, { timeout: 45_000 });
+    await expect(cells).toHaveCount(22, { timeout: 45_000 });
     await expect.poll(async () => {
       const response = await request.get(`${metadata.url}/api/kernels`, {headers});
       if (!response.ok()) return false;
@@ -534,8 +564,8 @@ print("VESORA_SCIENCE_PEER_CLEANED")`,
     expect(await peerViewer.evaluate(node=>getComputedStyle(node).color)).toBe(peerColor);
     expect(await scienceViewer.evaluate(node=>getComputedStyle(node).color)).not.toBe(peerColor);
     await expect(scienceViewer.getByRole('button',{name:'Freeze view',exact:true})).toBeEnabled();
-    const scienceInspector=scienceViewer.locator('details').filter({has:page.locator('summary').filter({hasText:/^Inspector$/})});
-    if(!await scienceInspector.evaluate(node=>node.open))await scienceInspector.locator('summary').click();
+    const scienceInspector=scienceViewer.locator('details > summary').filter({hasText:/^Inspector$/});
+    if(!await scienceInspector.evaluate(summary=>summary.parentElement.open))await scienceInspector.click();
     const sliceInput=scienceViewer.getByRole('slider',{name:'Surface X slice',exact:true});
     await sliceInput.fill('1');
     await page.waitForTimeout(300);
@@ -554,6 +584,10 @@ print("VESORA_SCIENCE_PEER_CLEANED")`,
     const peerPNG=await readFile(join(metadata.workspace,'science-peer-survived.png'));
     expect(peerPNG.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))).toBe(true);
     await run(19,'VESORA_SCIENCE_PEER_CLEANED');
+    await expect(page.locator('[data-vesora-viewer]')).toHaveCount(0);
+    await run(20,'VESORA_SPECTRUM_CONNECTED');
+    await expect(page.getByRole('figure', {name:'Spectrogram transfer',exact:true})).toBeVisible();
+    await run(21,'VESORA_SPECTRUM_REOPENED');
     await expect(page.locator('[data-vesora-viewer]')).toHaveCount(0);
     const offlineContext = await browser.newContext({offline:true});
     try {
@@ -584,8 +618,8 @@ print("VESORA_SCIENCE_PEER_CLEANED")`,
       expect(sciencePayload.snapshot.figure.slices[0].index).toBe(1);
       expect(sciencePayload.capture.source).toBe('accepted');
       expect(Number.isFinite(Date.parse(sciencePayload.capture.capturedAt))).toBe(true);
-      const offlineInspector=offline.locator('[data-vesora-viewer] details').filter({has:offline.locator('summary').filter({hasText:/^Inspector$/})});
-      if(!await offlineInspector.evaluate(node=>node.open))await offlineInspector.locator('summary').click();
+      const offlineInspector=offline.locator('[data-vesora-viewer] details > summary').filter({hasText:/^Inspector$/});
+      if(!await offlineInspector.evaluate(summary=>summary.parentElement.open))await offlineInspector.click();
       await expect(offline.getByRole('slider',{name:'Surface X slice',exact:true})).toHaveValue('1');
     } finally {
       await offlineContext.close();

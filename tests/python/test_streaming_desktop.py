@@ -1,4 +1,5 @@
 """Real Qt binary streaming, retained identity and invocation-time PNG."""
+import asyncio
 import json
 import os
 import struct
@@ -46,6 +47,57 @@ def test_qt_binary_append_keeps_window_identity_and_exports(tmp_path, monkeypatc
         output = fig.savefig(tmp_path / "stream-latest.png", width=800, height=500, scale=2, timeout=45)
         assert struct.unpack(">II", output.read_bytes()[16:24]) == (1600, 1000)
         assert any(kind == "stream-export" for kind, _ in packets)
+    finally:
+        fig.close()
+        vs.process_events()
+
+
+def test_qt_spectrogram_sends_just_the_row_next_to_a_static_line(tmp_path, monkeypatch):
+    pytest.importorskip("PySide6")
+    from vesora import host as transport
+    from test_linked_desktop import javascript, wait_for
+
+    packets = []
+    encode = transport.binary_packet
+
+    def record(header, buffers):
+        packets.append((header["type"], sum(map(len, buffers))))
+        return encode(header, buffers)
+
+    monkeypatch.setattr(transport, "binary_packet", record)
+    fig = vs.subplots(1, 2)
+    try:
+        line = fig.panel(0, 0).plot(array("d", range(100_000)), array("d", range(100_000)))
+        spectrum = fig.panel(0, 1).spectrogram([0., 1., 2.], [10., 20.],
+                                                [[0., 1.], [2., 3.], [4., 5.]], max_rows=3)
+        fig.savefig(tmp_path / "initial-spectrum.png", timeout=45)
+        wait_for(lambda: fig._host.ready.is_set())
+        assert any(kind == "stream-snapshot" and size >= 1_600_000 for kind, size in packets)
+        packets.clear()
+        spectrum.append_rows([3.], [[6., 7.]])
+        wait_for(lambda: fig._host.ready.is_set())
+        assert packets and sum(size for _, size in packets) == 24, packets
+        assert all(kind != "stream-snapshot" for kind, _ in packets)
+
+        page = fig._window._vesora_view.page()
+        read_scene = f"""JSON.stringify((() => {{
+          const f = window.vesoraFigure;
+          const line = f.spec.layers.find(l => l.id === {json.dumps(line.id)});
+          const spectrum = f.spec.layers.find(l => l.id === {json.dumps(spectrum.id)});
+          return [f.registry.get(line.data.x).values.length, Array.from(f.registry.get(spectrum.data.y).values),
+            Array.from(f.registry.get(spectrum.data.z).values), f.getStreamingState(spectrum.id).nextSequence];
+        }})())"""
+        expected = [100_000, [1, 2, 3], [2, 3, 4, 5, 6, 7], 4]
+        assert json.loads(javascript(page, read_scene)) == expected
+
+        host = fig._host
+        previous = next(iter(host._views))
+        packets.clear()
+        asyncio.run_coroutine_threadsafe(previous.close(), host._loop).result(timeout=5)
+        wait_for(lambda: previous not in host._views and bool(host._views) and
+                 all(q.presented_revision == host._revision for q in host._views.values()))
+        assert any(kind == "stream-snapshot" and size >= 1_600_000 for kind, size in packets)
+        assert json.loads(javascript(page, read_scene)) == expected
     finally:
         fig.close()
         vs.process_events()

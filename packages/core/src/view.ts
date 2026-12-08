@@ -1,6 +1,7 @@
 import {Figure} from './figure';
+import {matchesDisplayedObservationGroup} from './analysis';
 import {DataRegistry} from './data';
-import {SnapshotStore,ownFrameEntry,captureObservation} from './snapshot-store';
+import {SnapshotStore,ownFrameEntry,captureObservation,displayedFrame} from './snapshot-store';
 import type {SnapshotLease} from './snapshot-store';
 import {streamError} from './streaming';
 import type {DataEntry,InspectionState,StreamState} from './types';
@@ -22,10 +23,12 @@ import {parseColor} from './color';
 import type {ScaleKind,ThemeTokens,HoverEvent,PointerPosition} from './types';
 import {colorMap} from './color';
 import {buildGeometry,gridEdges} from './geometry';
-import {prepareBars} from './statistics';
+import {histogramRows,prepareBars} from './statistics';
 import type {PreparedStatistics,StatMark} from './statistics';
 import {buildStatisticsGeometry} from './statistics-geometry';
 import {isAdvancedLayer,buildAdvancedGeometry} from './advanced';
+import {panelTimelineAxis,timelineSlots} from './timeline-lanes';
+import type {TimelineAxis} from './timeline-lanes';
 import type {PreparedAdvanced} from './advanced';
 import {pickAdvanced,selectAdvanced,highlightAdvanced,advancedTooltip} from './advanced-view';
 import {WebGLRenderer,cameraMatrix,cameraPreset,scientificAspect,geometryByteLength,geometryVertexCount,identity} from './renderer';
@@ -68,6 +71,7 @@ export class FigureView {
   private preparingAdvanced=new Map<string,PreparedAdvanced>();
   private advancedRequests=new Set<string>();
   private parallelBrushes=new Map<string,Record<string,Domain>>();
+  private timelineAxes=new WeakMap<Figure,Map<string,TimelineAxis|undefined>>();
   private barCache=new Map<string,{key:string;prepared:Map<string,PreparedStatistics>}>();
   private statisticsRequests=new Set<string>();
   private sources=new Set<string>();
@@ -85,6 +89,8 @@ export class FigureView {
   private snapshotId?:string;private frameCopies=new WeakMap<DataEntry,DataEntry>();
   private committedAt='';
   private deferredInvalidation=false;
+  private sourceEpoch=0;
+  private displayedEpoch=0;
   private snapshotStore:SnapshotStore;
   private ownsSnapshotStore:boolean;
   private retiredSnapshots=new Set<SnapshotLease>();
@@ -164,11 +170,13 @@ export class FigureView {
     if(this.disposed)return;
     if(this.frozenFigure){this.deferredInvalidation=true;return;}
     this.deferredInvalidation=false;
+    this.sourceEpoch++;
     this.generation++;this.failure=undefined;
     for(const key of this.statisticsRequests)this.scheduler.cancel(key);
     for(const source of this.sources)this.scheduler.release(source);
     this.sources.clear();this.statisticsRequests.clear();
-    this.inspection.clear();this.hoverIndices.clear();this.extents.clear();this.geometries.clear();this.plans.clear();this.statistics.clear();this.advanced.clear();this.preparingAdvanced.clear();for(const key of this.advancedRequests)this.scheduler.cancel(key);this.advancedRequests.clear();this.barCache.clear();this.previous.clear();
+    // Statistics describe the displayed frame until its replacement commits.
+    this.inspection.clear();this.hoverIndices.clear();this.extents.clear();this.geometries.clear();this.plans.clear();this.advanced.clear();this.preparingAdvanced.clear();for(const key of this.advancedRequests)this.scheduler.cancel(key);this.advancedRequests.clear();this.barCache.clear();this.previous.clear();
     for(const id of this.linkedSpec?.scatter??[])this.scheduler.cancel(`${id}:selected`);
     this.linkedResult=undefined;this.linkedSpec=undefined;this.selectedPlans.clear();this.scheduler.cancel('__linked');
     this.clearInteraction();
@@ -223,6 +231,11 @@ export class FigureView {
   }
   getInspectionView(panelId='main'):ViewSpec{return structuredClone(this.interactionFigure.panelView(panelId));}
   getInspectionSnapshot():Snapshot{return this.displayedSource.snapshot();}
+  [displayedFrame](){
+    if(!this.committedFigure)return undefined;
+    const {spec,registry}=this.committedFigure;
+    return {spec,registry,statistics:this.statistics,epoch:this.displayedEpoch};
+  }
   getInspectionSelection():HoverEvent|undefined{return this.selectedHit?structuredClone(this.selectedHit):undefined;}
   setInspectionSlice(targetLayerId:string,index:number):void{this.interactionFigure.setSliceIndex(targetLayerId,index);this.figure.emit('slicechange',{targetLayerId,index,mode:this.frozenFigure?'frozen':'live',frameId:this.completedFrames,snapshotId:this.snapshotId});}
   setInspectionView(panelId:string,patch:Partial<ViewSpec>):void{this.interactionFigure.setPanelView(panelId,patch);this.emitInspectionViewChange(panelId);}
@@ -300,7 +313,7 @@ export class FigureView {
   private panelMetadata(id:string,source=this.source):{panelId?:string}{return source.spec.layout?{panelId:id}:{};}
   private sourceExtent(layer:LayerSpec,axis:'x'|'y'|'z',scale:ScaleKind):Domain|undefined{
     const advanced=this.preparingAdvanced?.get(layer.id)??this.advanced?.get(layer.id);
-    if(advanced&&axis!=='z'){
+    if(advanced&&axis!=='z'&&layer.kind!=='spectrogram'){
       const domain=advanced.bounds[axis];
       if(scale!=='log'||domain[0]>0)return domain;
       const values=advanced.marks.flatMap(mark=>mark.kind==='point'?[mark[axis]]:mark.kind==='polygon'?mark.points.map(point=>point[axis==='x'?0:1]):[mark[axis==='x'?'x0':'y0'],mark[axis==='x'?'x1':'y1']]).filter(value=>Number.isFinite(value)&&value>0);
@@ -319,16 +332,26 @@ export class FigureView {
     const source=layer.data[axis];if(!source)return undefined;
     const entry=this.source.registry.get(source),cacheKey=`${source}:${entry.descriptor.version}:${scale}:${layer.kind}:${axis}`;
     const cached=this.extents.get(source);if(cached?.key===cacheKey)return cached.domain;
-    if(layer.kind!=='heatmap'||axis==='z'){const domain=entryExtent(entry,scale);this.extents.set(source,{key:cacheKey,domain});return domain;}
-    const values=layer.kind==='heatmap'&&(axis==='x'||axis==='y')?gridEdges(entry.values,scale):entry.values;
+    if((layer.kind!=='heatmap'&&layer.kind!=='spectrogram')||axis==='z'){const domain=entryExtent(entry,scale);this.extents.set(source,{key:cacheKey,domain});return domain;}
+    if(entry.descriptor.shape[0]===0)return undefined;
+    const values=gridEdges(entry.values,scale);
     // Pad only after linked panels have been unioned, including constant series.
     let min=Infinity,max=-Infinity;
     for(const value of values)if(Number.isFinite(value)&&(scale!=='log'||value>0)&&(scale!=='time'||Math.abs(value)<=8.64e15)){if(value<min)min=value;if(value>max)max=value;}
     const domain:Domain|undefined=min===Infinity?undefined:[min,max];this.extents.set(source,{key:cacheKey,domain});return domain;
   }
+  private timelineAxis(panelId:string,source=this.source):TimelineAxis|undefined{
+    if(source===this.figure)return panelTimelineAxis(source.spec,panelId);
+    // A captured frame owns its specification, so layout, ticks and hover can reuse its axis map.
+    let axes=this.timelineAxes.get(source);
+    if(!axes){axes=new Map();this.timelineAxes.set(source,axes);}
+    const key=source.spec.layout?.shareY?'shared':panelId;
+    if(!axes.has(key))axes.set(key,panelTimelineAxis(source.spec,panelId));
+    return axes.get(key);
+  }
   private categories(axis:'x'|'y',panelId:string,source=this.source):string[]|undefined{
     const spec=source.spec,shared=spec.layout?.[axis==='x'?'shareX':'shareY'];
-    if(axis==='y'){const timeline=source.panelLayers(panelId).find(layer=>layer.visible&&layer.kind==='eventTimeline');if(timeline)return (timeline.options as {lanes:string[]}).lanes;}
+    if(axis==='y'){const timeline=this.timelineAxis(panelId,source);if(timeline?.visible)return timeline.labels;}
     return spec.categories?.[`${axis}:${shared?'shared':panelId}`];
   }
   private axisValue(axis:'x'|'y',value:number,panelId:string):string|number{
@@ -480,7 +503,11 @@ export class FigureView {
   private async prepareAdvancedLayers(generation:number):Promise<Map<string,PreparedAdvanced>>{
     const layers=this.source.spec.layers.filter(layer=>layer.visible&&isAdvancedLayer(layer)),keys=new Set(layers.map(layer=>`advanced:${layer.id}`)),prepared=new Map<string,PreparedAdvanced>();
     for(const key of this.advancedRequests)if(!keys.has(key))this.scheduler.cancel(key);this.advancedRequests=keys;
-    await Promise.all(layers.map(async layer=>{const value=await this.scheduler.queryAdvanced(`advanced:${layer.id}`,layer,this.source.registry);if(!this.disposed&&generation===this.generation)prepared.set(layer.id,value);}));
+    await Promise.all(layers.map(async layer=>{
+      const slots=layer.kind==='eventTimeline'?timelineSlots(layer,this.timelineAxis(layer.panelId??'main')!):undefined;
+      const value=await this.scheduler.queryAdvanced(`advanced:${layer.id}`,layer,this.source.registry,slots);
+      if(!this.disposed&&generation===this.generation)prepared.set(layer.id,value);
+    }));
     return prepared;
   }
   private observationRows(layerId:string):Set<number>|undefined{
@@ -492,7 +519,10 @@ export class FigureView {
   }
   private commitObservationSelection(layerId:string,indices:readonly number[]):boolean{
     const source=this.interactionFigure,groups=source.spec.observationGroups;
-    if(!groups?.some(group=>group.members.some(member=>member.layerId===layerId)))return false;
+    const group=groups?.find(group=>group.members.some(member=>member.layerId===layerId));
+    if(!groups||!group||this.displayedEpoch!==this.sourceEpoch)return false;
+    const displayedGroup=this.displayedSource.spec.observationGroups?.find(entry=>entry.id===group.id);
+    if(!matchesDisplayedObservationGroup(source,group,displayedGroup,this.displayedSource.acceptedRevision))return false;
     const displayed=this.displayedSource.spec.layers.find(layer=>layer.id===layerId),live=source.spec.layers.find(layer=>layer.id===layerId);
     if(!displayed||!live||Object.entries(displayed.data).some(([channel,id])=>live.data[channel]!==id||this.displayedSource.registry.get(id).descriptor.version!==source.registry.get(id).descriptor.version))return false;
     const next=groups.map(group=>{
@@ -530,7 +560,7 @@ export class FigureView {
           const member=!!link&&(link.scatter.includes(layer.id)||link.histogram===layer.id),active=member&&!!link?.selection;
           const observationRows=this.observationRows(layer.id);
           const baseStyle=active||observationRows?{...layer.style,opacity:(layer.style.opacity??1)*.3}:layer.style;
-          const key=JSON.stringify([versions,layer.options,baseStyle,bounds,zDomain,view.xScale,view.yScale,view.zScale,rect.width,rect.height,layer.kind==='bar'?this.barCache.get(panel.id)?.key:undefined]);
+          const key=JSON.stringify([versions,layer.options,baseStyle,bounds,zDomain,view.xScale,view.yScale,view.zScale,rect.width,rect.height,layer.kind==='bar'?this.barCache.get(panel.id)?.key:nextAdvanced.get(layer.id)?.timelineSlots]);
           const cache=this.geometries.get(layer.id);let plan:PointPlan|LineResult|BandResult|undefined,info:PanelInfo;
           const prepared=nextStatistics.get(layer.id);
           const advanced=nextAdvanced.get(layer.id);
@@ -632,6 +662,7 @@ export class FigureView {
       this.linkedResult=linked;this.linkedSpec=link;this.selectedPlans=nextSelectedPlans;
       for(const [id,plan] of nextPlans)if(plan.kind==='points'||plan.kind==='density')this.previous.set(id,plan.kind);
       const previousFigure=this.committedFigure;
+      this.displayedEpoch=this.sourceEpoch;
       this.committedFigure=this.renderingFigure;this.committedRevision=this.frameRevision;this.lastFrameMs=performance.now()-this.frameStarted;this.completedFrames++;this.committedGeometryBytes=geometryBytes;
       this.displayedLayout={stacked:this.renderingStacked,width:this.width,height:this.height};
       // The completed frame must carry the predicate that produced its pixels.
@@ -1075,7 +1106,7 @@ export class FigureView {
           const a=denormalize(axis.reverse?1-hi:lo,axis.domain,axis.scale),b=denormalize(axis.reverse?1-lo:hi,axis.domain,axis.scale);
           const ranges={...this.parallelBrushes.get(layer.id),[axis.key]:[a,b] as Domain};this.parallelBrushes.set(layer.id,ranges);predicate={layerId:layer.id,ranges};
           selected=advanced.items.filter(item=>advanced.axes!.every((axis,i)=>{const range=ranges[axis.key],value=(item.values as number[])[i];return !range||Number.isFinite(value)&&value>=range[0]&&value<=range[1];})).map(item=>item.index);
-        }else selected=selectAdvanced(advanced,bounds);
+        }else selected=selectAdvanced(advanced,bounds,panel.view);
         const committed=this.commitObservationSelection(layer.id,selected);
         const result:Selection={kind:'points',layerId:layer.id,...this.panelMetadata(panel.id,source),indices:selected.slice(0,10000),count:selected.length,truncated:selected.length>10000,...({bounds,predicate,sourceRevision:source.acceptedRevision,mode:this.frozenFigure?'frozen':'live',observationGroupsCommitted:committed,sourceKind:layer.kind==='spectrogram'?'window':layer.kind==='contour'?'cell':'sample'} as {})};
         this.figure.emit('selection',result);continue;
@@ -1089,7 +1120,12 @@ export class FigureView {
           if(target.x[0]<=bounds.x[1]&&target.x[1]>=bounds.x[0]&&target.y[0]<=bounds.y[1]&&target.y[1]>=bounds.y[0])selected.add(prepared.items[mark.itemIndex].index);
         }
         const indices=Array.from(selected).sort((a,b)=>a-b).slice(0,10000);
-        const result:Selection={kind:prepared.kind==='hist'?'bins':prepared.kind==='bar'?'bars':'boxes',layerId:layer.id,...this.panelMetadata(panel.id,source),indices,count:selected.size,truncated:selected.size>indices.length};
+        let result:Selection={kind:prepared.kind==='hist'?'bins':prepared.kind==='bar'?'bars':'boxes',layerId:layer.id,...this.panelMetadata(panel.id,source),indices,count:selected.size,truncated:selected.size>indices.length};
+        if(prepared.kind==='hist'){
+          const grouped=source.spec.observationGroups?.some(group=>group.members.some(member=>member.layerId===layer.id));
+          const committed=!!grouped&&this.commitObservationSelection(layer.id,histogramRows(source.registry.get(layer.data.samples).values,prepared,selected));
+          result={...result,bounds,sourceRevision:source.acceptedRevision,mode:this.frozenFigure?'frozen':'live',observationGroupsCommitted:committed};
+        }
         this.figure.emit('selection',result);continue;
       }
       if(layer.kind!=='scatter'&&layer.kind!=='line')continue;

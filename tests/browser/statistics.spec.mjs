@@ -45,6 +45,8 @@ async function hover(page,x,y,xd,yd){
     return {x:offset.left+r.left+(x-xd[0])/(xd[1]-xd[0])*r.width,y:offset.top+r.top+(1-(y-yd[0])/(yd[1]-yd[0]))*r.height};
   },{x,y,xd,yd});
   await page.mouse.move(p.x,p.y);
+  // The renderer resolves pointer motion on the next animation frame.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
 }
 async function selectAll(page){
   const p=await page.evaluate(()=>{const r=fig.view.panels[0].rect,offset=fig.view.overlay.getBoundingClientRect();return {left:offset.left+r.left+1,top:offset.top+r.top+1,right:offset.left+r.left+r.width-1,bottom:offset.top+r.top+r.height-1};});

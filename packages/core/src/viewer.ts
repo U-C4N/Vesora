@@ -2,6 +2,22 @@ import type {Figure} from './figure';
 import {toHTMLAsync} from './html-export-async';
 import type {Domain, HoverEvent, LayerSpec, Selection, ThemeInput, ViewSpec, ViewState, XHoverEvent} from './types';
 import {VIEWER_STYLE} from './viewer-style';
+import {displayedFrame} from './snapshot-store';
+import {numericReader} from './data';
+import {entryExtent} from './source-metadata';
+import {normalize, denormalize} from './scales';
+import {formatTimeTick, formatValue} from './presentation';
+import type {StatItem} from './statistics';
+
+// Items are ordered by source index. Empty box groups can leave gaps.
+function statisticAt(items:readonly StatItem[],index:number):StatItem|undefined{
+  let lo=0,hi=items.length;
+  while(lo<hi){
+    const mid=lo+Math.floor((hi-lo)/2);
+    if(items[mid].index<index)lo=mid+1;else hi=mid;
+  }
+  return items[lo]?.index===index?items[lo]:undefined;
+}
 
 export type ViewerTheme = 'dark' | 'light';
 export type ViewerMode = 'studio' | 'embed';
@@ -64,6 +80,8 @@ const number = (value:number) => formatter.format(value);
 const inspectionHint='Select or hover a sample to inspect its coordinates.';
 const PAGE_SIZE=20;
 const OVERVIEW_KINDS=new Set(['line','band','spectrogram']);
+const overviewKeys='Left and Right pan. Up zooms in and Down zooms out. Home and End move to either edge. Escape resets the x range.';
+const rangeKeys=new Set(['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','Escape']);
 const tokenProperties:Record<keyof ViewerChromeTokens,string>={background:'bg',panel:'panel',text:'text',muted:'muted',border:'line',control:'control',accent:'accent',error:'error'};
 function presentationPatch(input:ViewerPresentationOptions,document:Document):ViewerPresentationOptions {
   if(!input||typeof input!=='object')throw new TypeError('Viewer options must be an object.');
@@ -124,6 +142,9 @@ export function mountViewer(figure:Figure, container:HTMLElement, options:Viewer
   const overviewWindow=create('div','vv-overview-window',overviewTrack);
   const cursorGuide=create('div','vv-cursor-guide',plot);cursorGuide.hidden=true;cursorGuide.setAttribute('aria-hidden','true');
   const help=create('p','vv-help',plot);help.textContent='Drag to explore · wheel to zoom · double-click to reset';
+  const plotHelp=help.textContent;
+  overviewTrack.addEventListener('focus',()=>text(help,overviewKeys));
+  overviewTrack.addEventListener('blur',()=>text(help,plotHelp));
   const sidebar=create('aside','vv-sidebar',body);sidebar.setAttribute('aria-label','Figure inspector');
   const layerDetails=create('details','',sidebar);layerDetails.open=true;create('summary','',layerDetails).textContent='Layers';
   const layerList=create('div','vv-layers',layerDetails);
@@ -158,7 +179,8 @@ export function mountViewer(figure:Figure, container:HTMLElement, options:Viewer
   let disposed=false,mounted=false,exporting=false,pendingTheme=false,theme:ViewerTheme=options.theme??'dark',layerKey='',panelKey='',sliceKey='',metadataLayerKey='',metadataKey='',recordKey='';
   let selectedObservation:HoverEvent|undefined=figure.spec.inspection?.selection?structuredClone(figure.spec.inspection.selection):undefined;
   let lastXHover:XHoverEvent|null=null,lastCell:HoverEvent|undefined,selectionPage=0,selectionEvent:Selection|undefined;
-  let overviewState:{panelId:string;full:Domain;domain?:Domain}|undefined;
+  let selectionSourceKey:string|undefined;
+  let overviewState:{panelId:string;full:Domain}|undefined;
   let overviewDrag:{pointerId:number;originClient:number;origin:number;full:Domain;panelId:string;moved:boolean}|undefined;
   const initialViews:ViewState=figure.captureViews();
   const removers:Array<()=>void>=[];const downloads=new Set<string>();
@@ -218,15 +240,14 @@ export function mountViewer(figure:Figure, container:HTMLElement, options:Viewer
     }
     for(const node of layerList.querySelectorAll<HTMLButtonElement>('button')){const layer=shown.layers.find(item=>item.id===node.dataset.layerId);if(!layer)continue;node.setAttribute('aria-pressed',String(layer.visible));node.setAttribute('aria-label',`${layer.style.label??layer.kind}: ${layer.visible?'hide':'show'} layer`);node.querySelector<HTMLElement>('.vv-swatch')!.style.background=layer.style.color??'var(--vv-accent)';text(node.querySelector<HTMLElement>('.vv-layer-label')!,layer.style.label??layer.kind);}
   };
-  const sync3d=(captured?:ReturnType<Figure['getInspectionSnapshot']>)=>{
-    const shown=captured?.figure??figure.spec;
+  const sync3d=(shown:Figure['spec'],registry:Figure['registry'])=>{
     const panels=[{id:'main',view:shown.view,title:shown.title},...(shown.panels??[]).filter(panel=>panel.id!=='main').map(panel=>({id:panel.id,view:panel.view,title:panel.title}))].filter(panel=>panel.view?.kind==='3d');
     camera.hidden=!panels.length;const key=JSON.stringify(panels.map(panel=>[panel.id,panel.title]));
     if(key!==panelKey){panelKey=key;const previous=panelSelect.value;panelSelect.replaceChildren();for(const panel of panels){const option=document.createElement('option');option.value=panel.id;option.textContent=panel.title||panel.id;panelSelect.append(option);}if(panels.some(panel=>panel.id===previous))panelSelect.value=previous;}
-    equalAxes.setAttribute('aria-pressed',String(panels.length>0&&Boolean(figure.getInspectionView(panelSelect.value).equalAspect)));
+    equalAxes.setAttribute('aria-pressed',String(Boolean(panels.find(panel=>panel.id===panelSelect.value)?.view?.equalAspect)));
     const relations=shown.slices??[];const nextKey=JSON.stringify(relations.map(relation=>[relation.sourceLayerId,relation.targetLayerId,relation.axis]));
     if(nextKey!==sliceKey){sliceKey=nextKey;slices.replaceChildren();for(const relation of relations){const source=shown.layers.find(layer=>layer.id===relation.sourceLayerId);if(!source)continue;const label=create('label','vv-field',slices);label.append(document.createTextNode(''));const input=create('input','',label);input.dataset.target=relation.targetLayerId;input.type='range';input.min='0';input.step='1';input.setAttribute('aria-label',`${source.style.label??'Surface'} ${relation.axis.toUpperCase()} slice`);input.addEventListener('input',()=>run(()=>figure.setInspectionSlice(relation.targetLayerId,Number(input.value))));}}
-    for(const input of slices.querySelectorAll<HTMLInputElement>('input')){const relation=relations.find(item=>item.targetLayerId===input.dataset.target),source=relation&&shown.layers.find(layer=>layer.id===relation.sourceLayerId);if(!relation||!source)continue;const count=captured?captured.sources.find(item=>item.id===source.data[relation.axis])?.shape[0]??0:figure.registry.get(source.data[relation.axis]).values.length;input.max=String(Math.max(0,count-1));input.value=String(relation.index);input.parentElement!.firstChild!.textContent=`${relation.axis.toUpperCase()} slice · ${relation.index+1} / ${count}`;}
+    for(const input of slices.querySelectorAll<HTMLInputElement>('input')){const relation=relations.find(item=>item.targetLayerId===input.dataset.target),source=relation&&shown.layers.find(layer=>layer.id===relation.sourceLayerId);if(!relation||!source)continue;const count=registry.get(source.data[relation.axis]).descriptor.shape[0];input.max=String(Math.max(0,count-1));input.value=String(relation.index);input.parentElement!.firstChild!.textContent=`${relation.axis.toUpperCase()} slice · ${relation.index+1} / ${count}`;}
     slices.hidden=!relations.length;
   };
   const pairs=(parent:HTMLElement,values:Array<[string,string]>)=>{const list=create('dl','vv-properties',parent);for(const [name,value] of values){create('dt','',list).textContent=name;create('dd','',list).textContent=value;}};
@@ -274,11 +295,12 @@ export function mountViewer(figure:Figure, container:HTMLElement, options:Viewer
       }
     }
   };
-  metadataLayer.addEventListener('change',()=>syncMetadata(figure.getInspectionState().mode==='frozen'?figure.getInspectionSnapshot().figure:figure.spec));
+  const shownSpec=()=>figure[displayedFrame]()?.spec??figure.spec;
+  metadataLayer.addEventListener('change',()=>syncMetadata(shownSpec()));
   const refresh=()=>{
     if(disposed)return;
-    const state=figure.getInspectionState(),captured=state.mode==='frozen'?figure.getInspectionSnapshot():undefined,shown=captured?.figure??figure.spec;
-    syncLayers(shown);sync3d(captured);syncMetadata(shown);
+    const state=figure.getInspectionState(),frame=figure[displayedFrame](),shown=frame?.spec??figure.spec;
+    syncLayers(shown);sync3d(shown,frame?.registry??figure.registry);syncMetadata(shown);
     const stats=figure.diagnostics();const streams=Object.values(stats.streams);const inspectionEnabled=options.live!==false,live=inspectionEnabled&&streams.length>0;
     const omitted=figure.inspect().filter(info=>info.kind==='surface'&&(info.omittedTriangles??0)>0);
     surfaceQuality.hidden=!omitted.length;
@@ -292,15 +314,12 @@ export function mountViewer(figure:Figure, container:HTMLElement, options:Viewer
     pill.dataset.mode=state.mode==='frozen'?'frozen':live?'live':'ready';
     text(status,state.mode==='frozen'?`Frozen snapshot${state.capturedAt?` · ${new Date(state.capturedAt).toLocaleTimeString()}`:''}`:live?'Live':'Ready');
     syncOverview();
-    const capture=figure.spec.inspection,capturedAt=state.capturedAt??capture?.capturedAt;
+    const capture=shown.inspection,capturedAt=state.capturedAt??capture?.capturedAt;
     captureNotice.hidden=!capturedAt;
     text(captureNotice,capturedAt?`Captured ${capturedAt}${state.snapshotId??capture?.snapshotId?` · Snapshot ${state.snapshotId??capture?.snapshotId}`:''}${capture?` · Source frame ${capture.frameId}`:''}`:'');
     text(diagnostics,`Backend: ${stats.backend??'unmounted'}\nWorker: ${stats.worker?'active':'cooperative fallback'}\nSource: ${number(stats.sourceBytes)} bytes\nFrame: ${state.frameId}\nSnapshot: ${number(state.snapshotBytes)} / ${number(state.maxSnapshotBytes)} bytes\nAccepted / displayed revision: ${state.acceptedRevision} / ${state.displayedRevision}${streams.length?`\nRetained: ${number(streams.reduce((sum,stream)=>sum+stream.retained,0))}\nEvicted: ${number(streams.reduce((sum,stream)=>sum+stream.evicted,0))}`:''}`);
     png.disabled=html.disabled=exporting||!mounted;reset.disabled=!mounted;
   };
-  const shownSpec=()=>figure.getInspectionState().mode==='frozen'?figure.getInspectionSnapshot().figure:figure.spec;
-  const sourceValues=(id?:string):ArrayLike<number>|undefined=>{if(!id||!figure.registry?.has(id))return;try{return figure.registry.get(id).values;}catch{return;}};
-  const finiteExtent=(values:ArrayLike<number>):Domain|undefined=>{let min=Infinity,max=-Infinity;for(let i=0;i<values.length;i++){const value=values[i];if(!Number.isFinite(value))continue;if(value<min)min=value;if(value>max)max=value;}return min<max?[min,max]:undefined;};
   const addLine=(parent:HTMLElement,value:string)=>{const node=create('p','vv-sample-line',parent);node.textContent=value;return node;};
   const representationName=(info?:{kind:string;exact?:boolean;method?:string})=>{if(!info)return;const method=info.method??'';if(info.kind==='density'||/density|count aggregation/i.test(method))return 'density';if(info.kind==='line'&&info.exact===false)return 'reduced line';if(info.exact===true)return 'exact';if(info.kind==='line'&&/min\/max|pixel column/i.test(method))return 'reduced line';};
   const representationFor=(spec:Figure['spec'],layerId:string)=>{const inspected=figure.inspect().find(info=>info.layerId===layerId);const record=spec.observation?.representation;const recorded=record&&record.status==='rendered'?record.layers.find(info=>info.layerId===layerId):undefined;return representationName(inspected)??representationName(recorded);};
@@ -355,44 +374,135 @@ export function mountViewer(figure:Figure, container:HTMLElement, options:Viewer
     return panels;
   };
   const overviewEligible=(panel:{view:ViewSpec;layers:LayerSpec[]})=>panel.view?.kind==='2d'&&(!panel.view.projection||panel.view.projection==='cartesian')&&(panel.view.xScale==='linear'||panel.view.xScale==='time')&&panel.layers.some(layer=>layer.visible!==false&&OVERVIEW_KINDS.has(layer.kind));
-  const paintOverview=(full:Domain,domain:Domain)=>{const span=full[1]-full[0]||1,left=Math.min(1,Math.max(0,(domain[0]-full[0])/span)),right=Math.min(1,Math.max(left,(domain[1]-full[0])/span));overviewWindow.style.left=`${left*100}%`;overviewWindow.style.width=`${Math.max((right-left)*100,.8)}%`;};
+  const paintOverview=(full:Domain,domain:Domain)=>{const left=Math.min(1,Math.max(0,normalize(domain[0],full))),right=Math.min(1,Math.max(left,normalize(domain[1],full)));overviewWindow.style.left=`${left*100}%`;overviewWindow.style.width=`${Math.max((right-left)*100,.8)}%`;};
   const applyXDomain=(panelId:string,domain:Domain|undefined)=>{const patch={xDomain:domain};if(figure.getInspectionState().mode==='frozen'){figure.setInspectionView(panelId,patch);return;}if(panelId==='main')figure.setView(patch);else figure.setPanelView(panelId,patch);};
   const syncOverview=()=>{
-    const spec=shownSpec(),panels=overviewPanels(spec).filter(overviewEligible),share=spec.layout?.shareX===true;
+    const frame=figure[displayedFrame]();
+    if(!frame){overview.hidden=true;overviewState=undefined;return;}
+    const spec=frame.spec,panels=overviewPanels(spec).filter(overviewEligible),share=spec.layout?.shareX===true;
     const target=share?panels.length?{id:'main'}:undefined:panels.length===1?panels[0]:undefined;
     if(!target){overview.hidden=true;overviewState=undefined;return;}
     const watched=share?panels:[panels[0]];
     let min=Infinity,max=-Infinity;
-    for(const panel of watched)for(const layer of panel.layers)if(layer.visible!==false&&OVERVIEW_KINDS.has(layer.kind)){const span=finiteExtent(sourceValues(layer.data.x)??[]);if(!span)continue;min=Math.min(min,span[0]);max=Math.max(max,span[1]);}
+    for(const panel of watched)for(const layer of panel.layers){
+      if(layer.visible===false||!OVERVIEW_KINDS.has(layer.kind)||!frame.registry?.has(layer.data.x))continue;
+      const span=entryExtent(frame.registry.get(layer.data.x),panel.view.xScale);
+      if(span){min=Math.min(min,span[0]);max=Math.max(max,span[1]);}
+    }
     if(!(min<max)){overview.hidden=true;overviewState=undefined;return;}
     const full:Domain=[min,max];let domain:Domain|undefined;
-    try{const view=figure.getInspectionView(target.id);if(view.xDomain&&view.xDomain[0]<view.xDomain[1])domain=[view.xDomain[0],view.xDomain[1]];}catch{/* A mounted view reports the domain after the first frame. */}
-    overview.hidden=false;overviewState={panelId:target.id,full,domain};const shown=domain??full;paintOverview(full,shown);
-    overviewTrack.setAttribute('aria-valuemin',String(full[0]));overviewTrack.setAttribute('aria-valuemax',String(full[1]));overviewTrack.setAttribute('aria-valuenow',String(shown[0]));overviewTrack.setAttribute('aria-valuetext',`${shown[0]} to ${shown[1]}`);
+    const view=target.id==='main'?spec.view:spec.panels?.find(panel=>panel.id===target.id)?.view;
+    if(view?.xDomain)domain=view.xDomain;
+    overview.hidden=false;overviewState={panelId:target.id,full};const shown=domain??full;paintOverview(full,shown);
+    const span=shown[1]-shown[0];
+    const label=(value:number)=>view?.xScale==='time'&&(!view.xFormat||view.xFormat.kind==='date')
+      ?formatTimeTick(value,span,view.xFormat):formatValue(value,view?.xFormat,span);
+    overviewTrack.setAttribute('aria-valuemin',String(full[0]));overviewTrack.setAttribute('aria-valuemax',String(full[1]));
+    overviewTrack.setAttribute('aria-valuenow',String(Math.min(full[1],Math.max(full[0],shown[0]))));
+    const rangeText=`${label(shown[0])} to ${label(shown[1])}`;
+    overviewTrack.setAttribute('aria-valuetext',rangeText);
+    overviewTrack.setAttribute('aria-description',`${rangeText}. ${overviewKeys}`);
   };
-  const dataAt=(clientX:number,full:Domain)=>{const rect=overviewTrack.getBoundingClientRect(),width=Math.max(1,rect.width),fraction=Math.min(1,Math.max(0,(clientX-rect.left)/width));return full[0]+fraction*(full[1]-full[0]);};
+  const dataAt=(clientX:number,full:Domain)=>{const rect=overviewTrack.getBoundingClientRect(),width=Math.max(1,rect.width),fraction=Math.min(1,Math.max(0,(clientX-rect.left)/width));return denormalize(fraction,full);};
   overviewTrack.addEventListener('pointerdown',event=>{if(!overviewState||event.button!==0)return;try{overviewTrack.setPointerCapture?.(event.pointerId);}catch{/* Pointer capture is optional for a domain drag. */}const state=overviewState;overviewDrag={pointerId:event.pointerId,originClient:event.clientX,origin:dataAt(event.clientX,state.full),full:state.full,panelId:state.panelId,moved:false};});
   overviewTrack.addEventListener('pointermove',event=>{if(!overviewDrag||event.pointerId!==overviewDrag.pointerId)return;if(Math.abs(event.clientX-overviewDrag.originClient)>=3)overviewDrag.moved=true;const end=dataAt(event.clientX,overviewDrag.full);paintOverview(overviewDrag.full,[Math.min(overviewDrag.origin,end),Math.max(overviewDrag.origin,end)]);});
   overviewTrack.addEventListener('pointerup',event=>{if(!overviewDrag||event.pointerId!==overviewDrag.pointerId)return;const drag=overviewDrag;overviewDrag=undefined;if(!drag.moved)return;const end=dataAt(event.clientX,drag.full),domain:Domain=[Math.min(drag.origin,end),Math.max(drag.origin,end)];if(domain[1]>domain[0])run(()=>applyXDomain(drag.panelId,domain));});
   overviewTrack.addEventListener('dblclick',event=>{if(!overviewState)return;event.preventDefault();const panelId=overviewState.panelId;run(()=>applyXDomain(panelId,undefined));});
+  overviewTrack.addEventListener('keydown',event=>{
+    if(!overviewState||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey||!rangeKeys.has(event.key))return;
+    event.preventDefault();
+    const {panelId,full}=overviewState;
+    run(()=>{
+      if(event.key==='Escape'){applyXDomain(panelId,undefined);return;}
+      // Read the latest interaction view so key repeats accumulate before the next frame.
+      const current=figure.getInspectionView(panelId).xDomain??full;
+      const start=normalize(current[0],full),end=normalize(current[1],full);
+      let width=Math.min(1,end-start);
+      if(!(width>0))width=1;
+      let left=Math.max(0,Math.min(1-width,start));
+      switch(event.key){
+        case 'ArrowLeft': left-=width/10;break;
+        case 'ArrowRight': left+=width/10;break;
+        case 'Home': left=0;break;
+        case 'End': left=1-width;break;
+        case 'ArrowUp':
+        case 'ArrowDown': {
+          const nextWidth=event.key==='ArrowUp'?width/2:Math.min(1,width*2);
+          left+=(width-nextWidth)/2;width=nextWidth;break;
+        }
+      }
+      left=Math.max(0,Math.min(1-width,left));
+      const next:Domain=[denormalize(left,full),denormalize(left+width,full)];
+      if(next[0]<next[1]&&(next[0]!==current[0]||next[1]!==current[1]))applyXDomain(panelId,next);
+    });
+  });
   const selectionIndices=(event:Selection)=>event.kind==='density'||!('indices' in event)||!event.indices?undefined:Array.from(event.indices);
+  const selectedLayers=(event:Selection,spec:Figure['spec'])=>{
+    if(event.kind!=='linked'||!spec.selectionLink)return spec.layers.filter(layer=>layer.id===event.layerId);
+    const ids=[...spec.selectionLink.scatter,spec.selectionLink.histogram];
+    return ids.flatMap(id=>spec.layers.filter(layer=>layer.id===id));
+  };
+  const currentSelectionKey=(event:Selection)=>{
+    const frame=figure[displayedFrame]();
+    if(!frame)return;
+    return JSON.stringify([frame.epoch,selectedLayers(event,frame.spec).map(layer=>[
+      layer.id,Object.entries(layer.data).map(([channel,id])=>[channel,id,frame.registry?.has(id)?frame.registry.get(id).descriptor?.version:undefined]),
+      ...(event.kind==='bins'||event.kind==='boxes'?[layer.options]:[]),
+    ])]);
+  };
+  const clearStaleSelection=()=>{
+    if(selectionEvent&&selectionSourceKey!==currentSelectionKey(selectionEvent)){
+      selectionEvent=undefined;
+      selectionSourceKey=undefined;
+      selectionDetails.hidden=true;
+      tableBody.replaceChildren();
+    }
+  };
   const renderSelection=(event?:Selection)=>{
-    if(event){selectionEvent=event;selectionPage=0;}
+    if(event){selectionSourceKey=currentSelectionKey(event);selectionEvent=event;selectionPage=0;}
     const current=selectionEvent;
     if(!current||current.count<=0){selectionDetails.hidden=true;return;}
     selectionDetails.hidden=false;
     const indices=selectionIndices(current),preview=!!indices&&(('truncated' in current&&current.truncated)||indices.length<current.count);
-    const spec=shownSpec();
+    const frame=figure[displayedFrame]();
+    if(!frame){selectionDetails.hidden=true;return;}
     selectionSummary.textContent=`Selection · ${number(current.count)}`;
     text(selectionNote,!indices?`${number(current.count)} selected. No row preview was included.`:preview?`This page is a preview. ${number(current.count)} selected; ${number(indices!.length)} indices are included.`:`${number(current.count)} selected.`);
-    const layers=current.kind==='linked'&&spec.selectionLink?[...spec.selectionLink.scatter,spec.selectionLink.histogram].flatMap(id=>{const layer=spec.layers.find(item=>item.id===id);return layer?[layer]:[];}):spec.layers.filter(layer=>layer.id===current.layerId);
-    const columns:Array<{header:string;cell:(index:number)=>string}>=[{header:'Source index',cell:index=>String(index)}];
-    for(const layer of layers){const label=layer.style.label??layer.id;for(const [channel,source] of Object.entries(layer.data))columns.push({header:`${label} ${channel}`,cell:index=>{const values=sourceValues(source);return !values||index<0||index>=values.length||!Number.isFinite(values[index])?'—':String(values[index]);}});}
+    let headers:string[],rowValues:(index:number)=>Array<string|number>;
+    if(current.kind==='bins'||current.kind==='boxes'){
+      const items=frame.statistics.get(current.layerId)?.items??[];
+      headers=current.kind==='bins'
+        ? ['Bin','Left edge','Right edge','Count','Height']
+        : ['Group','Count','Q1','Median','Q3','Lower whisker','Upper whisker','Outliers'];
+      rowValues=index=>{
+        const item=statisticAt(items,index);
+        if(item?.kind==='hist')return [item.binIndex,item.left,item.right,item.count,item.height];
+        if(item?.kind==='boxplot')return [item.groupIndex,item.count,item.q1,item.median,item.q3,item.whiskerLow,item.whiskerHigh,item.outlierCount];
+        return headers.map(()=>'—');
+      };
+    }else{
+      headers=['Source index'];
+      const readers:Array<ReturnType<typeof numericReader>|undefined>=[];
+      for(const layer of selectedLayers(current,frame.spec)){
+        for(const [channel,id] of Object.entries(layer.data)){
+          headers.push(`${layer.style.label??layer.id} ${channel}`);
+          readers.push(frame.registry?.has(id)?numericReader(frame.registry.get(id)):undefined);
+        }
+      }
+      rowValues=index=>[index,...readers.map(reader=>{
+        const value=reader?.get(index);
+        return value!==undefined&&Number.isFinite(value)?value:'—';
+      })];
+    }
     const pages=Math.max(1,Math.ceil((indices?.length??0)/PAGE_SIZE));
     if(selectionPage>=pages)selectionPage=pages-1;if(selectionPage<0)selectionPage=0;
     const page=indices?indices.slice(selectionPage*PAGE_SIZE,selectionPage*PAGE_SIZE+PAGE_SIZE):[];
     tableHead.replaceChildren();tableBody.replaceChildren();tableWrap.hidden=page.length===0;
-    if(page.length){const head=document.createElement('tr');tableHead.append(head);for(const column of columns){const cell=document.createElement('th');cell.textContent=column.header;head.append(cell);}for(const index of page){const row=document.createElement('tr');tableBody.append(row);for(const column of columns){const cell=document.createElement('td');cell.textContent=column.cell(index);row.append(cell);}}}
+    if(page.length){
+      const head=document.createElement('tr');tableHead.append(head);
+      for(const header of headers){const cell=document.createElement('th');cell.textContent=header;head.append(cell);}
+      for(const index of page){const row=tableBody.insertRow();for(const value of rowValues(index))row.insertCell().textContent=String(value);}
+    }
     pager.hidden=!indices||indices.length<=PAGE_SIZE;text(pageLabel,`Page ${selectionPage+1} of ${pages}`);pagePrev.disabled=selectionPage<=0;pageNext.disabled=selectionPage>=pages-1;
   };
   pagePrev.addEventListener('click',()=>{if(selectionPage>0){selectionPage-=1;renderSelection();}});
@@ -401,7 +511,7 @@ export function mountViewer(figure:Figure, container:HTMLElement, options:Viewer
   applyPresentation(presentation);
   attachments.set(figure,handle);container.append(root);
   removers.push(
-    figure.on('frame',()=>{errorPanel.hidden=true;selectedObservation=figure.getInspectionSelection();lastXHover=null;refresh();showObservation(selectedObservation,!!selectedObservation);placeGuide();}),
+    figure.on('frame',()=>{clearStaleSelection();errorPanel.hidden=true;selectedObservation=figure.getInspectionSelection();lastXHover=null;refresh();showObservation(selectedObservation,!!selectedObservation);placeGuide();}),
     figure.on('inspectionchange',refresh),figure.on('representation',refresh),figure.on('error',event=>fail(event.message)),
     figure.on('runtimechange',event=>{if(event.status==='recovering')text(status,'Restoring graphics…');else if(event.status==='fallback')text(status,'Ready · cooperative processing');}),
     figure.on('click',event=>{selectedObservation=structuredClone(event);lastXHover=null;inspectDetails.open=true;showObservation(selectedObservation,true);placeGuide();}),

@@ -2,6 +2,7 @@
 import copy
 import importlib
 import json
+import math
 import re
 from array import array
 
@@ -261,3 +262,40 @@ def test_python_live_ecdf_events_recover_full_tied_membership_beyond_preview():
     fig._emit("selection",{"kind":"points","layerId":layer.id,"indices":[0],"count":1,"truncated":False,"mode":"frozen"})
     assert controller.query()["active"] is False
     controller.dispose(); fig.close()
+
+
+def test_histogram_membership_from_brush_and_bin_events():
+    fig = vs.Figure()
+    layer = fig.hist([9, 1, 5, 0, 10, 1, math.nan, -1, 11], bins=[0, 5, 10])
+    ids = ["nine", "one", "five", "zero", "ten", "another", "missing", "low", "high"]
+    group = fig.link_observations(dataset_id="hist", row_ids=ids, members=[layer])
+    fig._emit("selection", {"kind":"bins", "layerId":layer.id, "indices":[0], "count":1, "truncated":False})
+    assert group.query()["ids"] == ["one", "zero", "another"]
+    group.select_bounds(layer.id, {"x":[6,7], "y":[.5,1]})
+    assert group.query()["ids"] == ["nine", "five", "ten"]
+    group.select_bounds(layer.id, {"x":[6,7], "y":[4,5]})
+    assert group.query()["ids"] == []
+    fig.close()
+
+
+def test_advanced_brush_checks_the_segment_and_preserves_tangent_contact():
+    fig = vs.Figure()
+    layer = fig.phase_portrait([0, 10], [0, 10])
+    group = fig.link_observations(dataset_id="path", row_ids=["a", "b"], members=[layer])
+    group.select_bounds(layer.id, {"x":[0,1], "y":[9,10]})
+    assert group.query()["ids"] == []
+    group.select_bounds(layer.id, {"x":[4,5], "y":[5,6]})
+    assert group.query()["ids"] == ["b"]
+    fig.close()
+
+
+def test_advanced_brush_projects_log_segments_and_selects_points_of_contact():
+    fig = vs.Figure()
+    layer = fig.phase_portrait([1,100],[0,10])
+    fig.set_axes(xscale="log")
+    group = fig.link_observations(dataset_id="path", row_ids=["a","b"], members=[layer])
+    group.select_bounds(layer.id, {"x":[10,10], "y":[5,5]})
+    assert group.query()["ids"] == ["b"]
+    group.select_bounds(layer.id, {"x":[9,11], "y":[.5,1.5]})
+    assert group.query()["ids"] == []
+    fig.close()

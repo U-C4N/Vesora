@@ -176,7 +176,8 @@ class LocalHost:
             with self.figure._lock, self._state_lock:
                 supported = message.get("supportedTransportVersions", [])
                 version = 3 if isinstance(supported, list) and 3 in supported else message["transportVersion"]
-                queue = TransferQueue(self.figure._frozen_transfer, self._revision, version)
+                queue = TransferQueue(self.figure._frozen_transfer, self._revision, version,
+                                      spectrogram_rows=message.get("spectrogramRows") is True)
                 view_id = message.get("viewId")
                 if version == 3 and isinstance(view_id, str) and 0 < len(view_id) <= 128:
                     self._view_ids[socket] = view_id

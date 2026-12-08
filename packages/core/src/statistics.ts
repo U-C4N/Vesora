@@ -7,7 +7,6 @@ export type StatisticsOrientation = 'vertical' | 'horizontal';
 export interface HistogramSettings {bins: number | number[]; range?: [number, number]; density: boolean; cumulative: boolean}
 export interface BarSettings {orientation: StatisticsOrientation; barWidth: number}
 export interface BoxplotSettings {orientation: StatisticsOrientation; whis: number; showfliers: boolean; boxWidth: number}
-type StatisticalLayer = LayerSpec & {options?: HistogramSettings | BarSettings | BoxplotSettings};
 
 export interface HistogramItem {kind: 'hist'; index: number; binIndex: number; left: number; right: number; count: number; height: number}
 export interface BarItem {kind: 'bar'; index: number; position: number; value: number; base: number; start: number; end: number; orientation: StatisticsOrientation}
@@ -66,7 +65,7 @@ function orientation(value: string): asserts value is StatisticsOrientation {
   if (value !== 'vertical' && value !== 'horizontal') throw new Error('Invalid statistical orientation');
 }
 /** Cooperative finite filtering and bin counting; raw source buffers remain unchanged. */
-export function* histogramSteps(layer: StatisticalLayer, registry: DataRegistry | DataStore): Generator<void, PreparedStatistics> {
+export function* histogramSteps(layer: LayerSpec, registry: DataRegistry | DataStore): Generator<void, PreparedStatistics> {
   const values = source(storage(registry), layer, 'samples');
   const options = layer.options as HistogramSettings;
   if (!options || typeof options.density !== 'boolean' || typeof options.cumulative !== 'boolean') throw new TypeError('Invalid histogram options');
@@ -160,7 +159,7 @@ function quantile(sorted: Float64Array, p: number): number {
   const h = (sorted.length - 1) * p, low = Math.floor(h), fraction = h - low;
   return fraction === 0 ? sorted[low] : sorted[low] * (1 - fraction) + sorted[low + 1] * fraction;
 }
-export function* boxplotSteps(layer: StatisticalLayer, registry: DataRegistry | DataStore): Generator<void, PreparedStatistics> {
+export function* boxplotSteps(layer: LayerSpec, registry: DataRegistry | DataStore): Generator<void, PreparedStatistics> {
   const store = storage(registry), options = layer.options as BoxplotSettings;
   if (!options) throw new Error('Missing boxplot options');
   orientation(options.orientation); positive(options.boxWidth, 'boxWidth');
@@ -216,20 +215,38 @@ export function* boxplotSteps(layer: StatisticalLayer, registry: DataRegistry | 
   }
   return yield* finalizeBoundsSteps(prepared);
 }
-export function statisticsSteps(layer: StatisticalLayer, registry: DataRegistry | DataStore): Generator<void, PreparedStatistics> {
+export function statisticsSteps(layer: LayerSpec, registry: DataRegistry | DataStore): Generator<void, PreparedStatistics> {
   if ((layer.kind as string) === 'hist') return histogramSteps(layer, registry);
   if ((layer.kind as string) === 'boxplot') return boxplotSteps(layer, registry);
   throw new Error('Only histogram and boxplot layers have asynchronous statistics');
 }
-export function prepareStatistics(layer: StatisticalLayer, registry: DataRegistry | DataStore): PreparedStatistics {
+export function prepareStatistics(layer: LayerSpec, registry: DataRegistry | DataStore): PreparedStatistics {
   const steps = statisticsSteps(layer, registry);
   while (true) {const step = steps.next(); if (step.done) return step.value;}
+}
+
+/** Resolve selected histogram geometry to raw row ordinals. All-data edges stay fixed. */
+export function histogramRows(samples:NumericArray,prepared:PreparedStatistics,selection:Bounds|Set<number>):number[]{
+  const bins=prepared.items as HistogramItem[];
+  if(!bins.length)return [];
+  const selected=selection instanceof Set?selection:new Set(bins.filter(bin=>
+    bin.right>=selection.x[0]&&bin.left<=selection.x[1]&&bin.height>=selection.y[0]&&selection.y[1]>=0).map(bin=>bin.binIndex));
+  if(!selected.size)return [];
+  const rows:number[]=[];
+  for(let i=0;i<samples.length;i++){
+    const value=samples[i];
+    if(!Number.isFinite(value)||value<bins[0].left||value>bins[bins.length-1].right)continue;
+    let lo=0,hi=bins.length;
+    while(lo+1<hi){const mid=(lo+hi)>>>1;if(value<bins[mid].left)hi=mid;else lo=mid;}
+    if(selected.has(lo))rows.push(i);
+  }
+  return rows;
 }
 
 /** Panel-local layout. Hidden group members keep their slot; hidden stacks do not contribute. */
 export function prepareBars(layers: LayerSpec[], registry: DataRegistry | DataStore, mode: 'group' | 'stack' | 'overlay' = 'group'): Map<string, PreparedStatistics> {
   if (!['group', 'stack', 'overlay'].includes(mode)) throw new Error('Invalid bar mode');
-  const store = storage(registry), bars = layers.filter(layer => (layer.kind as string) === 'bar') as StatisticalLayer[];
+  const store = storage(registry), bars = layers.filter(layer => layer.kind === 'bar');
   const output = new Map<string, PreparedStatistics>(), stacks = new Map<number, {positive: number; negative: number}>();
   let direction: StatisticsOrientation | undefined, width: number | undefined;
   for (const [slot, layer] of bars.entries()) {

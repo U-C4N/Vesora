@@ -315,6 +315,22 @@ describe('declarative React chart integration', () => {
     expect(fig.layers[0].x).toEqual([2, 3, 4]);
   });
 
+  it('checks newly accepted values without rereading missing historic rows',async()=>{
+    const ref=createRef<VesoraChartHandle<Row>>();
+    let oldReads=0;
+    const missing=Array.from({length:256},(_,i)=>({id:String(i),time:i,get revenue(){oldReads++;return null;},expense:NaN}));
+    await render(<VesoraChart {...base} ref={ref} data={missing} streaming={{maxPoints:256}}/>);
+    oldReads=0;
+    await act(async()=>{await ref.current!.appendRows([{id:'next',time:256,revenue:1,expense:NaN}]);});
+    expect(oldReads).toBe(0);
+    expect(container.querySelector('[data-vesora-chart]')?.getAttribute('data-vesora-state')).toBe('ready');
+    // The only finite value in this batch is evicted immediately.
+    const batch=Array.from({length:257},(_,i)=>({id:String(i+257),time:i+257,revenue:i===0?1:null,expense:NaN}));
+    await act(async()=>{await ref.current!.appendRows(batch);});
+    expect(container.querySelector('[data-vesora-chart]')?.getAttribute('data-vesora-state')).toBe('empty');
+    expect(oldReads).toBe(0);
+  });
+
   it('keeps frozen callbacks bound to displayed rows while accepted appends advance',async()=>{
     const reference=createRef<VesoraChartHandle<Row>>(),clicked=vi.fn();
     await render(<VesoraChart {...base} ref={reference} streaming={{maxPoints:2}} onClick={clicked}/>);

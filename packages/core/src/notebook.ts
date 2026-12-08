@@ -1,8 +1,8 @@
-import {figure,Layer} from './figure';
-import {decodeData} from './data';
+import {figure} from './figure';
+import {applyStreamDelta} from './stream-transfer';
 import {setWorkerURL} from './scheduler';
 import {mountViewer,type ViewerHandle} from './viewer';
-import type {NumericArray,Snapshot} from './types';
+import type {Snapshot} from './types';
 declare const __VESORA_WORKER_SOURCE__:string;
 interface WidgetModel {
   get(key:string):any;
@@ -91,46 +91,7 @@ export function render({model,el}:{model:WidgetModel;el:HTMLElement}):()=>void{
         rememberRevision(message.revision);
         if(transportVersion===2)await fig.ready();
       }else{
-        if(message.baseRevision!==appliedRevision)throw new Error('Transfer revision mismatch');
-        const versions=new Map<string,number>();
-        // Decode and check every payload before the first canonical append.
-        // A damaged later buffer must not partially apply an earlier update.
-        const transactions=transportVersion===3?message.transactions:message.updates.map((update:any)=>({revision:message.revision,updates:[update]}));
-        if(!Array.isArray(transactions))throw new Error('Invalid append transactions');
-        let transactionRevision=message.baseRevision;
-        const prepared=transactions.map((transaction:any)=>{
-          if(!Array.isArray(transaction.updates)||!transaction.updates.length)throw new Error('Invalid append transaction');
-          if(transportVersion===3&&(!Number.isSafeInteger(transaction.revision)||transaction.revision<=transactionRevision||transaction.revision>message.revision))throw new Error('Invalid transaction revision');
-          transactionRevision=transaction.revision;
-          const seen=new Set<string>();
-          return {revision:transaction.revision,updates:transaction.updates.map((update:any)=>{
-          if(seen.has(update.layerId))throw new Error('Duplicate layer in append transaction');seen.add(update.layerId);
-          const layer=new Layer(fig,update.layerId),channels=Object.keys(layer.spec.data);
-          const state=fig.getStreamingState(update.layerId);
-          if(!state||state.streamId!==update.state.streamId)throw new Error('Stream epoch mismatch');
-          if(update.channels.length!==channels.length||new Set(update.channels.map((item:any)=>item.channel)).size!==channels.length)throw new Error('Invalid append channels');
-          const data:Record<string,NumericArray>={};
-          for(const item of update.channels){
-            if(layer.spec.data[item.channel]!==item.sourceId||item.descriptor.id!==item.sourceId)throw new Error('Append channel source mismatch');
-            const source=fig.registry.get(item.sourceId).descriptor;
-            const previous=versions.get(item.sourceId)??source.version;
-            if(previous!==item.baseVersion||item.descriptor.version!==previous+1)throw new Error('Source revision mismatch');
-            if(item.descriptor.dtype!==source.dtype||item.descriptor.shape.length!==1)throw new Error('Append dtype/shape mismatch');
-            data[item.channel]=decodeData(item.descriptor,parts[item.bufferIndex]);
-            versions.set(item.sourceId,item.descriptor.version);
-          }
-          if(channels.some(channel=>data[channel].length!==data.x.length))throw new Error('Append channel lengths differ');
-          return {layer,data};
-          })};
-        });
-        if(transportVersion===3&&transactionRevision!==message.revision)throw new Error('Incomplete append transaction revisions');
-        const pending:Promise<void>[]=[];
-        for(const transaction of prepared){
-          if(transportVersion===3){await fig.appendDataBatch(transaction.updates,{waitFor:'accepted'});rememberRevision(transaction.revision);}
-          else pending.push(fig.appendDataBatch(transaction.updates));
-          if(pending.length===32){await Promise.all(pending);pending.length=0;}
-        }
-        await Promise.all(pending);
+        await applyStreamDelta(fig,message,parts,appliedRevision,rememberRevision);
       }
       if(disposed||current!==generation)return;
       appliedRevision=message.revision;applyingView=false;el.style.pointerEvents=originalPointerEvents;
@@ -168,7 +129,7 @@ export function render({model,el}:{model:WidgetModel;el:HTMLElement}):()=>void{
     model.send({type:'event',event,payload,viewId,revision:frame?.revision??appliedRevision,...(frame?{frameId:frame.frameId,snapshotId:frame.snapshotId}:{} )});
   });
   model.on('change:snapshot',update);model.on('change:buffers',update);model.on('change:revision',update);model.on('msg:custom',custom);update();
-  model.send({type:'hello',transportVersion:2,supportedTransportVersions:[2,3],viewId});
+  model.send({type:'hello',transportVersion:2,supportedTransportVersions:[2,3],spectrogramRows:true,viewId});
   return ()=>{disposed=true;generation++;resetFrameReports();model.send({type:'dispose-view',viewId});model.off('change:snapshot',update);model.off('change:buffers',update);model.off('change:revision',update);model.off('msg:custom',custom);viewer?.dispose();fig.close();el.style.pointerEvents=originalPointerEvents;URL.revokeObjectURL(workerURL);setWorkerURL(undefined);};
 }
 export default {render};

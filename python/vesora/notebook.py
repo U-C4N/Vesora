@@ -66,18 +66,25 @@ def make_widget(figure: Any) -> Any:
         buffers = traitlets.List(traitlets.Bytes()).tag(sync=True)
         revision = traitlets.Int(0).tag(sync=True)
 
-        def __init__(self) -> None:
+        def __init__(self, figure: Any) -> None:
             super().__init__()
-            self._restore_comm_route = _install_comm_route_compatibility(self.comm)
+            self._figure = figure
+            self._figure_lock = figure._lock
             self._vesora_closed = False
             self._export_requests: dict[str, asyncio.Future[bytes]] = {}
             self._views: dict[str, TransferQueue] = {}
             self._transfer_timer: threading.Timer | None = None
             self._transfer_deadline: float | None = None
             self._binary_revision_update = False
-            self.on_msg(self._receive)
-            figure._listeners.append(self._update)
-            self._update()
+            self._restore_comm_route = None
+            try:
+                self._restore_comm_route = _install_comm_route_compatibility(self.comm)
+                self.on_msg(self._receive)
+                figure._listeners.append(self._update)
+                self._update()
+            except Exception:
+                self.close()
+                raise
 
         def _should_send_property(self, key: str, value: Any) -> bool:
             # Binary packets already carry the accepted revision. Keep the trait
@@ -88,7 +95,10 @@ def make_widget(figure: Any) -> Any:
             return super()._should_send_property(key, value)
 
         def _update(self) -> None:
-            with figure._lock:
+            with self._figure_lock:
+                if self._vesora_closed:
+                    return
+                figure = self._figure
                 if self._views:
                     previous = self._binary_revision_update
                     self._binary_revision_update = True
@@ -102,13 +112,15 @@ def make_widget(figure: Any) -> Any:
                     return
                 snapshot = figure.snapshot()
                 buffers = [figure._data_bytes(source["id"], source["version"]) for source in snapshot["sources"]]
-                with self.hold_sync():
+                # A local trait observer may close the widget during this update.
+                # Publish the coherent model before notifying those observers.
+                with self.hold_sync(), self.hold_trait_notifications():
                     self.buffers = buffers
                     self.snapshot = snapshot
                     self.revision += 1
 
         def _send_transfers(self) -> None:
-            with figure._lock:
+            with self._figure_lock:
                 if self._vesora_closed:
                     return
                 for view_id, queue in tuple(self._views.items()):
@@ -131,7 +143,7 @@ def make_widget(figure: Any) -> Any:
                 self._transfer_deadline = None
                 if deadline is not None:
                     def retry() -> None:
-                        with figure._lock:
+                        with self._figure_lock:
                             # cancel() cannot stop a callback already waiting on
                             # this lock. Such a callback must not clear a new timer.
                             if self._transfer_timer is not timer:
@@ -159,18 +171,21 @@ def make_widget(figure: Any) -> Any:
             future.get_loop().call_soon_threadsafe(finish)
 
         def _receive(self, widget: Any, content: Any, buffers: Any) -> None:
-            with figure._lock:
-                self._receive_locked(widget, content, buffers)
+            with self._figure_lock:
+                if not self._vesora_closed:
+                    self._receive_locked(widget, content, buffers)
 
         def _receive_locked(self, widget: Any, content: Any, buffers: Any) -> None:
             if not isinstance(content, dict):
                 return
+            figure = self._figure
             kind, view_id = content.get("type"), content.get("viewId")
             if kind == "hello" and content.get("transportVersion") in (2, 3) and isinstance(view_id, str):
                 supported = content.get("supportedTransportVersions", [])
                 version = 3 if isinstance(supported, list) and 3 in supported else content["transportVersion"]
                 previous = self._views.get(view_id)
-                queue = TransferQueue(figure._frozen_transfer, self.revision, version)
+                queue = TransferQueue(figure._frozen_transfer, self.revision, version,
+                                      spectrogram_rows=content.get("spectrogramRows") is True)
                 if "heldFrame" in content:
                     queue.restore_frozen_frame(content["heldFrame"], previous.frame if previous else None)
                 self._views[view_id] = queue
@@ -223,44 +238,64 @@ def make_widget(figure: Any) -> Any:
                 raise ValueError("timeout must be positive")
             from .export import png_options
             options = png_options(width=width, height=height, scale=scale)
-            if self._vesora_closed:
-                raise RuntimeError("Notebook widget is closed")
             request_id = uuid.uuid4().hex
             future = asyncio.get_running_loop().create_future()
-            self._export_requests[request_id] = future
-            message = {"type": "export", "requestId": request_id}
-            if options:
-                message["options"] = options
-            if self._views or figure._streams:
-                snapshot, buffers, _ = figure._frozen_transfer()
-                message.update(type="stream-export", snapshot=snapshot,
-                               bufferLengths=[len(part) for part in buffers])
-                if self._views:
-                    message["viewId"] = next(iter(self._views))
-                self.send(message, buffers=buffers)
-            else:
-                self.send(message)
             try:
+                with self._figure_lock:
+                    if self._vesora_closed:
+                        raise RuntimeError("Notebook widget is closed")
+                    self._export_requests[request_id] = future
+                    message = {"type": "export", "requestId": request_id}
+                    if options:
+                        message["options"] = options
+                    if self._views or self._figure._streams:
+                        snapshot, buffers, _ = self._figure._frozen_transfer()
+                        message.update(type="stream-export", snapshot=snapshot,
+                                       bufferLengths=[len(part) for part in buffers])
+                        if self._views:
+                            message["viewId"] = next(iter(self._views))
+                        self.send(message, buffers=buffers)
+                    else:
+                        self.send(message)
                 return await asyncio.wait_for(future, timeout)
             finally:
-                self._export_requests.pop(request_id, None)
+                with self._figure_lock:
+                    self._export_requests.pop(request_id, None)
 
         def close(self) -> None:
-            with figure._lock:
-                if not getattr(self, "_vesora_closed", True):
-                    self._vesora_closed = True
-                    if self._update in figure._listeners:
-                        figure._listeners.remove(self._update)
-                    for future in tuple(self._export_requests.values()):
-                        if not future.done():
-                            self._finish_export(future, error=RuntimeError("Widget closed during export"))
-                    self._export_requests.clear()
-                    self._views.clear()
-                    if self._transfer_timer is not None:
-                        self._transfer_timer.cancel()
-                        self._transfer_timer = None
-                    self._transfer_deadline = None
+            if not hasattr(self, "_figure_lock"):
+                super().close()
+                return
+            with self._figure_lock:
+                if self._vesora_closed:
+                    return
+                self._vesora_closed = True
+                figure, self._figure = self._figure, None
+                if figure._widget is self:
+                    figure._widget = None
+                if self._update in figure._listeners:
+                    figure._listeners.remove(self._update)
+                self.on_msg(self._receive, remove=True)
+                for future in tuple(self._export_requests.values()):
+                    if not future.done() and not future.get_loop().is_closed():
+                        self._finish_export(future, error=RuntimeError("Widget closed during export"))
+                self._export_requests.clear()
+                self._views.clear()
+                if self._transfer_timer is not None:
+                    self._transfer_timer.cancel()
+                    self._transfer_timer = None
+                self._transfer_deadline = None
+                if self._restore_comm_route is not None:
                     self._restore_comm_route()
-            super().close()
+                    self._restore_comm_route = None
+                try:
+                    super().close()
+                finally:
+                    # Drop the initial synced model even if its closed Python widget is kept.
+                    with self.hold_trait_notifications():
+                        self.buffers = []
+                        self.snapshot = {}
 
-    return VesoraWidget()
+    with figure._lock:
+        figure._ensure_open()
+        return VesoraWidget(figure)

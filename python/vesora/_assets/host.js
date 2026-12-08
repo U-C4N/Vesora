@@ -1,4 +1,4 @@
-import { figure, Layer, decodeData } from '/assets/runtime.js';
+import { figure, applyStreamDelta } from '/assets/runtime.js';
 import { mountViewer } from '/assets/viewer.js';
 
 const token=new URL(location.href).searchParams.get('token');
@@ -98,45 +98,7 @@ async function applyTransfer(header,parts){
       rememberRevision(header.revision);
       if(transportVersion===2)await fig.ready();
     }else{
-      if(header.baseRevision!==currentRevision)throw new Error('Transfer revision mismatch');
-      const versions=new Map();
-      // Check the complete packet before committing its first append.
-      const transactions=transportVersion===3?header.transactions:header.updates.map(update=>({revision:header.revision,updates:[update]}));
-      if(!Array.isArray(transactions))throw new Error('Invalid append transactions');
-      let transactionRevision=header.baseRevision;
-      const prepared=transactions.map(transaction=>{
-        if(!Array.isArray(transaction.updates)||!transaction.updates.length)throw new Error('Invalid append transaction');
-        if(transportVersion===3&&(!Number.isSafeInteger(transaction.revision)||transaction.revision<=transactionRevision||transaction.revision>header.revision))throw new Error('Invalid transaction revision');
-        transactionRevision=transaction.revision;
-        const seen=new Set();
-        return {revision:transaction.revision,updates:transaction.updates.map(update=>{
-        if(seen.has(update.layerId))throw new Error('Duplicate layer in append transaction');seen.add(update.layerId);
-        const layer=new Layer(fig,update.layerId),channels=Object.keys(layer.spec.data);
-        const state=fig.getStreamingState(update.layerId);
-        if(!state||state.streamId!==update.state.streamId)throw new Error('Stream epoch mismatch');
-        if(update.channels.length!==channels.length||new Set(update.channels.map(item=>item.channel)).size!==channels.length)throw new Error('Invalid append channels');
-        const data={};
-        for(const item of update.channels){
-          if(layer.spec.data[item.channel]!==item.sourceId||item.descriptor.id!==item.sourceId)throw new Error('Append channel source mismatch');
-          const source=fig.registry.get(item.sourceId).descriptor;
-          const previous=versions.get(item.sourceId)??source.version;
-          if(previous!==item.baseVersion||item.descriptor.version!==previous+1)throw new Error('Source revision mismatch');
-          if(item.descriptor.dtype!==source.dtype||item.descriptor.shape.length!==1)throw new Error('Append dtype/shape mismatch');
-          data[item.channel]=decodeData(item.descriptor,parts[item.bufferIndex]);
-          versions.set(item.sourceId,item.descriptor.version);
-        }
-        if(channels.some(channel=>data[channel].length!==data.x.length))throw new Error('Append channel lengths differ');
-        return {layer,data};
-        })};
-      });
-      if(transportVersion===3&&transactionRevision!==header.revision)throw new Error('Incomplete append transaction revisions');
-      const pending=[];
-      for(const transaction of prepared){
-        if(transportVersion===3){await fig.appendDataBatch(transaction.updates,{waitFor:'accepted'});rememberRevision(transaction.revision);}
-        else pending.push(fig.appendDataBatch(transaction.updates));
-        if(pending.length===32){await Promise.all(pending);pending.length=0;}
-      }
-      await Promise.all(pending);
+      await applyStreamDelta(fig,header,parts,currentRevision,rememberRevision);
     }
     if(version!==generation)return;
     currentRevision=header.revision;applyingView=false;chart.style.pointerEvents='';status.textContent=header.inspectionRegistration==='unrecognized'?'The frozen view remains available locally. Return to live to restore Python callbacks.':'';
@@ -165,7 +127,7 @@ async function exportSnapshot(header,parts){
 function connect(){
   socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}${endpoint('/ws')}`);
   socket.binaryType='arraybuffer';
-  socket.onopen=()=>{reconnects=0;const held=transportVersion===3?frameMetadata():undefined;send({type:'hello',transportVersion:2,supportedTransportVersions:[2,3],viewId,...(held?.mode==='frozen'&&held.revision!==undefined?{heldFrame:{revision:held.revision,frameId:held.frameId,snapshotId:held.snapshotId}}:{})});};
+  socket.onopen=()=>{reconnects=0;const held=transportVersion===3?frameMetadata():undefined;send({type:'hello',transportVersion:2,supportedTransportVersions:[2,3],spectrogramRows:true,viewId,...(held?.mode==='frozen'&&held.revision!==undefined?{heldFrame:{revision:held.revision,frameId:held.frameId,snapshotId:held.snapshotId}}:{})});};
   socket.onmessage=event=>{
     if(event.data instanceof ArrayBuffer){
       try{const {header,parts}=unpack(event.data);if(header.type==='stream-export')void exportSnapshot(header,parts);else applying=applyTransfer(header,parts);}

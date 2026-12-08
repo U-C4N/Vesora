@@ -4,7 +4,63 @@ import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const kinds=['ecdf','spectrogram','eventTimeline','errorbar','contour','quiver','parallelCoordinates','paretoFront','phasePortrait','ternary'];
+
+test('spectrogram frequency limits cover the drawn cells at every scale', async ({page}) => {
+  for (const [frequencies, scale, expected] of [
+    [[10, 100, 1000], 'log', [Math.sqrt(10), Math.sqrt(10000000)]],
+    [[10, 20, 30], 'linear', [5, 35]],
+    [[100], 'log', null],
+  ]) {
+    const domain = await page.evaluate(async ({frequencies, scale}) => {
+      const fig = core.figure({width: 800, height: 420});
+      fig.spectrogram([0, 1], frequencies, [frequencies, frequencies]);
+      fig.setView({xScale: scale});
+      await window.mount(fig);
+      return fig.view.panels[0].bounds.x;
+    }, {frequencies, scale});
+    if (expected) {
+      expect(domain[0]).toBeCloseTo(expected[0]);
+      expect(domain[1]).toBeCloseTo(expected[1]);
+    } else {
+      expect(domain[0]).toBeLessThan(100);
+      expect(domain[1]).toBeGreaterThan(100);
+    }
+    for (const frequency of frequencies) {
+      const position = await page.evaluate(frequency => window.screenPoint(frequency, 0), frequency);
+      await page.mouse.move(...position);
+      await expect.poll(() => page.evaluate(() => window.events.hover.at(-1)?.frequency)).toBe(frequency);
+    }
+  }
+  const explicit = await page.evaluate(async () => {
+    fig.setView({xDomain: [80, 120]});
+    await fig.ready();
+    return fig.view.panels[0].bounds.x;
+  });
+  expect(explicit).toEqual([80, 120]);
+});
 test.beforeEach(async({page})=>{await page.goto('/tests/browser/advanced-harness.html');await page.waitForFunction(()=>window.loaded);});
+
+test('pointer brushes resolve histogram sample IDs and reject empty diagonal space',async({page})=>{
+  const brush=async(x0,y0,x1,y1)=>{
+    const [a,b]=await page.evaluate(([x0,y0,x1,y1])=>[window.screenPoint(x0,y0),window.screenPoint(x1,y1)],[x0,y0,x1,y1]);
+    await page.keyboard.down('Shift');await page.mouse.move(...a);await page.mouse.down();await page.mouse.move(...b);await page.mouse.up();await page.keyboard.up('Shift');
+  };
+  await page.evaluate(async()=>{
+    const fig=window.core.figure(),layer=fig.hist([9,1,1,1],{bins:[0,5,10]});
+    window.group=window.core.linkObservations(fig,{datasetId:'hist',rowIds:['nine','a','b','c'],members:[{layer}]});await window.mount(fig);
+  });
+  await brush(1,.3,4,.8);
+  await expect.poll(()=>page.evaluate(()=>window.group.query().ids)).toEqual(['a','b','c']);
+  expect(await page.evaluate(()=>window.events.selection.at(-1))).toMatchObject({kind:'bins',indices:[0],count:1});
+  await page.evaluate(async()=>{
+    const fig=window.core.figure(),layer=fig.phasePortrait([0,10],[0,10]);
+    window.group=window.core.linkObservations(fig,{datasetId:'path',rowIds:['a','b'],members:[{layer}]});await window.mount(fig);
+  });
+  await brush(.2,9,1,9.8);
+  await expect.poll(()=>page.evaluate(()=>window.group.query().ids)).toEqual([]);
+  await page.evaluate(()=>window.fig.ready());await brush(4,4,6,6);
+  await expect.poll(()=>page.evaluate(()=>window.group.query().ids)).toEqual(['b']);
+});
 
 test('all ten chart families render, capture protocol9 and produce PNG',async({page},testInfo)=>{
   const result=await page.evaluate(async()=>{const info=await window.gallery();return {info,snapshot:window.fig.snapshot(),errors:window.events.errors};});
@@ -65,6 +121,24 @@ test('short real resource stress leaves bounded sources, no queues and no failed
   expect(result.before.pending).toBe(0);expect(result.before.pendingExports).toBe(0);expect(result.before.sourceBytes).toBeLessThan(1024);expect(result.sourceCount).toBe(0);expect(result.errors).toEqual([]);
 });
 
+test('a brush on the previous displayed frame cannot select a replacement group',async({page})=>{
+  const result=await page.evaluate(async()=>{
+    await window.createGroup();
+    const fig=window.fig,old=window.group;
+    const entry=fig.spec.observationGroups[0],panel=fig.view.panels[1],rect=panel.rect;
+    old.dispose();
+    const replacement=window.core.linkObservations(fig,{id:entry.id,datasetId:entry.datasetId,rowIds:entry.rowIds,members:entry.members});
+    const brush=()=>fig.view.select([rect.left,rect.top,rect.left+rect.width,rect.top+rect.height],panel);
+    // Both operations run before requestAnimationFrame can commit the new owner.
+    brush();
+    const stale= replacement.query().active;
+    await fig.ready();
+    brush();
+    return {stale,live:replacement.query().active};
+  });
+  expect(result).toEqual({stale:false,live:true});
+});
+
 test('imported cohorts brush without an application controller and frozen selection stays private',async({page})=>{
   await page.evaluate(async()=>{
     await window.createGroup();window.group.selectIds(['b','d']);await window.fig.ready();
@@ -85,6 +159,32 @@ test('imported cohorts brush without an application controller and frozen select
     return {live:window.fig.spec.observationGroups[0].selectedIds,displayed:payload.snapshot.figure.observationGroups[0].selectedIds,errors:window.events.errors};
   });
   expect(state.live).toEqual(['b']);expect(state.displayed).toEqual(['d']);expect(state.errors).toEqual([]);
+});
+
+test('frozen selection changes preserve the live owner when an observation group ID is reused', async ({page}) => {
+  const layerId = await page.evaluate(async () => {
+    const {scatter} = await window.createGroup();
+    group.selectIds(['b']);
+    await fig.ready();
+    fig.freezeInspection();
+    return scatter;
+  });
+  await page.getByRole('button', {name: 'Clear selection', exact: true}).click();
+  await expect.poll(() => page.evaluate(() => fig.getInspectionSnapshot().figure.observationGroups[0].selectedIds)).toBeUndefined();
+  expect(await page.evaluate(() => group.query().ids)).toEqual(['b']);
+  const replacementIds = await page.evaluate(async layerId => {
+    await fig.resumeLive();
+    const old = group;
+    fig.setObservationGroups([]);
+    const replacement = core.linkObservations(fig, {
+      id: old.id, datasetId: 'new-run', rowIds: ['e','f','g','h'], members: [{layerId}],
+    });
+    old.dispose();
+    replacement.selectIds(['h']);
+    await fig.ready();
+    return replacement.query().ids;
+  }, layerId);
+  expect(replacementIds).toEqual(['h']);
 });
 
 test('Float64 spectral values and decibels remain visible outside Float32 exponent range',async({page})=>{

@@ -1,6 +1,56 @@
 import {test,expect} from '@playwright/test';
 import {readFile} from 'node:fs/promises';
 
+test('frozen selection pages and the range strip read the displayed source', async ({page}) => {
+  await page.goto('/tests/browser/harness.html');
+  const corners = await page.evaluate(async () => {
+    const {figure} = await import('/packages/core/dist/runtime.js');
+    const {mountViewer} = await import('/packages/core/dist/viewer.js');
+    const x = Array.from({length: 25}, (_, i) => i);
+    const fig = figure({height: 420}), line = fig.plot(x, x.map(i => i + 100));
+    fig.setView({xDomain: [-2, 26], yDomain: [95, 128]});
+    const viewer = mountViewer(fig, document.querySelector('#chart'));
+    window.frozenPage = {fig, line, viewer};
+    await fig.ready();
+    fig.freezeInspection();
+    const panel = fig.view.panels[0], offset = fig.view.overlay.getBoundingClientRect();
+    return [[-1, 99], [25, 125]].map(([x, y]) => [
+      offset.left + panel.rect.left + (x + 2) / 28 * panel.rect.width,
+      offset.top + panel.rect.top + (128 - y) / 33 * panel.rect.height,
+    ]);
+  });
+  await page.keyboard.down('Shift');
+  await page.mouse.move(...corners[0]);
+  await page.mouse.down();
+  await page.mouse.move(...corners[1], {steps: 5});
+  await page.mouse.up();
+  await page.keyboard.up('Shift');
+  const selection = page.locator('.vv-selection');
+  await selection.locator('summary').click();
+  await expect(selection.locator('tbody tr')).toHaveCount(20);
+  await page.evaluate(() => {
+    const x = Array.from({length: 25}, (_, i) => i + 1000);
+    window.frozenPage.line.setData({x, y: x.map(i => i + 1000)});
+  });
+  await selection.getByRole('button', {name: 'Next'}).click();
+  await expect(selection.locator('tbody tr').first().locator('td')).toHaveText(['20', '20', '120']);
+  await page.evaluate(async () => {
+    const {fig} = window.frozenPage;
+    fig.setInspectionView('main', {xDomain: [1, 23]});
+    await fig.ready({target: 'displayed'});
+  });
+  await expect(page.getByRole('slider', {name: 'Visible x range'})).toHaveAttribute('aria-valuemax', '24');
+  const frameId = await page.evaluate(() => window.frozenPage.fig.getInspectionState().frameId);
+  await page.locator('#chart').evaluate(host => { host.style.width = '760px'; });
+  await page.waitForFunction(previous => window.frozenPage.fig.getInspectionState().frameId > previous, frameId);
+  await expect(selection.locator('tbody tr').first().locator('td')).toHaveText(['20', '20', '120']);
+  await expect(page.getByRole('slider', {name: 'Visible x range'})).toHaveAttribute('aria-valuemax', '24');
+  await page.evaluate(() => window.frozenPage.fig.resumeLive());
+  await expect(selection).toBeHidden();
+  await expect(page.getByRole('slider', {name: 'Visible x range'})).toHaveAttribute('aria-valuemax', '1024');
+  await page.evaluate(() => { window.frozenPage.viewer.dispose(); window.frozenPage.fig.close(); });
+});
+
 test('surface omission counts follow displayed geometry and distinguish triangles from vertices',async({page})=>{
   await page.goto('/tests/browser/harness.html');
   const initial=await page.evaluate(async()=>{

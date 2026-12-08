@@ -124,11 +124,11 @@ export class QueryScheduler {
   }
 
   /** Source-version keyed preparation; large charts run outside the UI thread. */
-  queryAdvanced(key:string,layer:LayerSpec,registry:DataRegistry|DataStore):Promise<PreparedAdvanced>{
+  queryAdvanced(key:string,layer:LayerSpec,registry:DataRegistry|DataStore,timelineSlots?:number[]):Promise<PreparedAdvanced>{
     const snapshot=structuredClone(layer),ids=Object.values(snapshot.data);
-    return this.submit<PreparedAdvanced>(key,ids,['advanced',snapshot.kind,snapshot.id,snapshot.data,snapshot.options],registry,
-      function*(store){yield;return prepareAdvanced(snapshot,store);},
-      requestId=>({type:'advanced',requestId,key,layer:snapshot}));
+    return this.submit<PreparedAdvanced>(key,ids,['advanced',snapshot.kind,snapshot.id,snapshot.data,snapshot.options,timelineSlots],registry,
+      function*(store){yield;return prepareAdvanced(snapshot,store,timelineSlots);},
+      requestId=>({type:'advanced',requestId,key,layer:snapshot,timelineSlots}));
   }
 
   /** A selection depends on fixed sources, the rectangle and all-data bin edges. */

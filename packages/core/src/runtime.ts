@@ -1,6 +1,7 @@
 export {Figure,Layer,Panel,SurfaceSlice,SpectrogramLayer,Annotation,SelectionLink,figure,subplots,plot,plot3d,fillBetween,scatter,scatter3d,heatmap,surface,hist,bar,barh,boxplot,defaultView} from './figure';
 export type {Series,Grid,AxisSeries,Groups,LayerOptions,SurfaceSliceOptions,HistogramOptions,BarOptions,BoxplotOptions,FigureEvent,SelectionLinkOptions,ECDFOptions,SpectrogramOptions,TimelineEvent,ErrorbarOptions,ContourOptions,QuiverOptions,ParallelOptions,ParetoOptions,PhaseOptions,TernaryOptions} from './figure';
 export {ADVANCED_KINDS,isAdvancedLayer,prepareAdvanced,buildAdvancedGeometry,advancedBytes,queryECDF} from './advanced';
+export {applyStreamDelta} from './stream-transfer';
 export type {AdvancedMark,AdvancedItem,PreparedAdvanced,ECDFQueryOptions,ECDFQueryResult} from './advanced';
 export {createRunComparison,linkObservations} from './analysis';
 export type {ComparisonRun,RunComparisonOptions,ComparisonSample,ComparisonRow,RunComparison,ObservationGroupSpec,ObservationLinkOptions,ObservationPredicate,ObservationQueryOptions,ObservationPage,ObservationController} from './analysis';

@@ -1,6 +1,7 @@
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
 import {expect,it} from 'vitest';
+import {applyStreamDelta} from '../../packages/core/src/stream-transfer';
 
 function deferred<T>(){
   let resolve!:(value:T)=>void;
@@ -55,6 +56,7 @@ it('v3 acknowledges acceptance independently and reports the exact captured fram
   let state:any={mode:'live',acceptedRevision:0,displayedRevision:0,frameId:0},readyCalls=0,socket:any;
   const sources=new Map(['a-x','a-y','b-x','b-y'].map(id=>[id,{descriptor:{id,dtype:'float64',version:1,shape:[1],byteLength:8}}]));
   const fig={
+    spec:{layers:['a','b'].map(id=>({id,kind:'line',data:{x:`${id}-x`,y:`${id}-y`}}))},
     on:(event:string,callback:(value:any)=>void)=>events.set(event,callback),
     setInspectionEnabled:(value:boolean)=>enabled.push(value),getInspectionState:()=>({...state}),
     applySnapshot:()=>{state.acceptedRevision++;},restoreStreaming:()=>{},mount:()=>{},close:()=>{},
@@ -63,9 +65,8 @@ it('v3 acknowledges acceptance independently and reports the exact captured fram
     appendDataBatch:(updates:any[],options:any)=>{batches.push({updates,options});state.acceptedRevision++;return Promise.resolve();},
   };
   class Socket{static OPEN=1;readyState=1;onmessage?:(message:any)=>void;constructor(){socket=this;}send(value:string){messages.push(JSON.parse(value));}close(){}}
-  class Layer{spec:any;constructor(_figure:any,id:string){this.spec={data:{x:`${id}-x`,y:`${id}-y`}};}}
   const source=readFileSync(new URL('../../python/vesora/_assets/host.js',import.meta.url),'utf8').replace(/^import .*;\s*/gm, '');
-  runInNewContext(source,{figure:()=>fig,mountViewer:()=>({dispose:()=>{}}),Layer,decodeData:(_descriptor:any,buffer:ArrayBuffer)=>new Float64Array(buffer),
+  runInNewContext(source,{figure:()=>fig,mountViewer:()=>({dispose:()=>{}}),applyStreamDelta,
     URL,AbortController,ArrayBuffer,DataView,Uint8Array,TextDecoder,WebSocket:Socket,
     location:{href:'http://127.0.0.1/viewer?token=test',protocol:'http:',host:'127.0.0.1'},
     document:{getElementById:(id:keyof typeof nodes)=>nodes[id]},window:{addEventListener:()=>{}},setTimeout:(callback:()=>void)=>timers.push(callback)});

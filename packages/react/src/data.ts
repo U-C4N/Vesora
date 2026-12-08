@@ -23,6 +23,17 @@ export function formatValue(value: unknown, axis?: ChartAxis): string {
   return coreFormatValue(numeric, format ?? undefined);
 }
 
+/** Distance from the batch end to its most recent finite series value. */
+export function lastFiniteOffset(values: ReadonlyMap<string, Float64Array>): number {
+  let nearest = Infinity;
+  for (const column of values.values()) {
+    for (let offset = 0; offset < column.length && offset < nearest; offset++) {
+      if (Number.isFinite(column[column.length - 1 - offset])) {nearest = offset; break;}
+    }
+  }
+  return nearest;
+}
+
 export function prepareData<Row extends object>(data: readonly Row[], xKey: Extract<keyof Row, string>, series: readonly ChartSeries<Row>[], xAxis?: ChartAxis, yAxis?: ChartAxis) {
   if (!Array.isArray(data)) throw new TypeError('Chart data must be a row array.');
   const keys = new Set<string>();

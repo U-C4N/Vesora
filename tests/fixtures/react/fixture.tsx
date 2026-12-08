@@ -13,13 +13,14 @@ const initial: Row[] = [
 const series = [{key: 'revenue' as const, label: 'Revenue', color: '#2563eb'}, {key: 'expense' as const, label: 'Expense', color: '#dc2626'}];
 const quality = new URLSearchParams(window.location.search).has('quality');
 const streaming = new URLSearchParams(window.location.search).has('streaming');
+const categorical = new URLSearchParams(window.location.search).has('categorical');
 const initialData = quality ? initial.map(row => row.id === 'b' ? {...row, expense: null} : row) : initial;
 const xAxis = {type: 'time' as const, timeZone: 'UTC', locale: 'en-US'};
 const yAxis = {format: 'currency' as const, currency: 'TRY', locale: 'en-US'};
 
 function Fixture() {
-  const [data, setData] = useState(initialData);
-  const [type, setType] = useState<ChartType>('line');
+  const [data, setData] = useState(categorical ? [] : initialData);
+  const [type, setType] = useState<ChartType>(categorical ? 'bar' : 'line');
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -64,8 +65,8 @@ function Fixture() {
       <button onClick={() => {document.querySelector<HTMLElement>('#chart')!.style.width = '420px';}}>Resize card</button>
       {quality && <button onClick={() => setBand(previous => !previous)}>Toggle band</button>}
     </div>
-    <div id="chart">{mounted && <VesoraChart ref={chart} type={type} data={data} xKey="timestamp" series={displayedSeries} title="Revenue trend" theme={theme} height={300}
-      xAxis={xAxis} yAxis={alternateSchema?{format:'percent'}:yAxis} loading={loading} error={error}
+    <div id="chart">{mounted && <VesoraChart ref={chart} type={type} data={data} xKey={categorical ? 'id' : 'timestamp'} series={displayedSeries} title="Revenue trend" theme={theme} height={300}
+      xAxis={categorical ? undefined : xAxis} yAxis={alternateSchema?{format:'percent'}:yAxis} loading={loading} error={error}
       streaming={streaming ? {maxPoints: 3} : undefined}
       onClick={click} onSelection={value => setSelection(value.count)} onError={value => setLastError(value.message)}
       hoverMode={(quality || streaming) && type === 'line' ? 'x' : 'nearest'} onXHover={setXHover}

@@ -19,6 +19,19 @@ async function payload(page) {
   });
 }
 
+test('a categorical React chart accepts its first rows without remounting', async ({page}) => {
+  await page.goto('/tests/fixtures/react/harness.html?categorical');
+  const chart = page.locator('[data-vesora-chart]');
+  await expect(chart).toHaveAttribute('data-vesora-state', 'empty');
+  await page.evaluate(() => {window.originalCanvas = document.querySelector('.vesora-figure canvas');});
+  await page.getByRole('button', {name: 'Restore data'}).click();
+  await ready(page);
+  const {snapshot} = await payload(page);
+  expect(snapshot.figure.categories['x:main']).toEqual(['a', 'b', 'c']);
+  expect(snapshot.figure.layers).toHaveLength(2);
+  expect(await page.evaluate(() => window.originalCanvas === document.querySelector('.vesora-figure canvas'))).toBe(true);
+});
+
 test('StrictMode keeps one mounted figure; refresh retains source layers and the canvas', async ({page}) => {
   const errors = await open(page);
   await expect(page.locator('.vesora-figure')).toHaveCount(1);

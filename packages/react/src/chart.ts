@@ -1,6 +1,6 @@
 import {figure as createFigure, resolveTheme, validateAxisFormat} from '@vesora/core/runtime';
 import type {AxisFormat, Figure, Layer, LayerStyle, ViewSpec} from '@vesora/core';
-import {axisFormat, prepareData} from './data';
+import {axisFormat, lastFiniteOffset, prepareData} from './data';
 import type {VesoraChartProps} from './types';
 
 type Prepared = ReturnType<typeof prepareData>;
@@ -22,7 +22,7 @@ function retainedData(figure: Figure, layers: Map<string, Layer>, bands: Map<str
 }
 
 /** Validate the whole incoming chart offscreen before changing any live layer. */
-export function updateChart<Row extends object>(figure: Figure, layers: Map<string, Layer>, props: VesoraChartProps<Row>, visibility: Record<string, boolean> = {}, bands: Map<string, Layer> = new Map(), retainedRows?: readonly Row[]) {
+export function updateChart<Row extends object>(figure: Figure, layers: Map<string, Layer>, props: VesoraChartProps<Row>, visibility: Record<string, boolean> = {}, bands: Map<string, Layer> = new Map(), retainedRows?: () => readonly Row[]) {
   const {type, data, xKey, series, theme = 'light', height = 300, title = '', xAxis, yAxis, barMode = 'group', orientation = 'vertical', hoverMode = 'nearest'} = props;
   if (type !== 'line' && series.some(item => item.band)) throw new TypeError('Bands are supported only on line charts.');
   if (type !== 'line' && hoverMode === 'x') throw new TypeError('X hover is supported only on line charts.');
@@ -37,7 +37,7 @@ export function updateChart<Row extends object>(figure: Figure, layers: Map<stri
   const visibilityChanged = previous?.visibility !== visibilityKey;
   const axes = JSON.stringify([xAxis?.type, yAxis?.type, axisFormat(xAxis), axisFormat(yAxis), xAxis?.domain, yAxis?.domain, hoverMode, barMode, props.barWidth]);
   const axesChanged = previous?.axes !== axes;
-  const prepared = dataChanged ? prepareData(previous?.data === data ? retainedRows ?? data : data, xKey, series, positionAxis, horizontal ? xAxis : yAxis)
+  const prepared = dataChanged ? prepareData(previous?.data === data ? retainedRows?.() ?? data : data, xKey, series, positionAxis, horizontal ? xAxis : yAxis)
     : axesChanged || streamingChanged || visibilityChanged ? retainedData(figure, layers, bands, previous.prepared, horizontal) : previous.prepared;
   if (props.streaming) {
     if (!Number.isSafeInteger(maxPoints) || maxPoints! < 1) throw new RangeError('Streaming maxPoints must be a positive safe integer.');
@@ -130,10 +130,14 @@ export function updateChart<Row extends object>(figure: Figure, layers: Map<stri
     figure.setAxisFormat('x', null); figure.setAxisFormat('y', null);
     figure.restoreView({...view, xScale: 'linear', yScale: 'linear', xDomain: undefined, yDomain: undefined, xFormat: undefined, yFormat: undefined});
   }
-  const keys = new Set(series.map(item => item.key));
+  // A static empty dataset has no position type yet. Creating placeholder
+  // layers here would fix the axis as numeric before the first rows arrive.
+  // Streams need their layers immediately so appendRows can accept a batch.
+  const liveSeries = prepared.x.length || layers.size || maxPoints !== undefined ? series : [];
+  const keys = new Set(liveSeries.map(item => item.key));
   for (const [key, layer] of layers) if (!keys.has(key as Extract<keyof Row, string>)) {layer.remove(); layers.delete(key);}
   for (const [key, layer] of bands) if (!prepared.bands.has(key)) {layer.remove(); bands.delete(key);}
-  for (const [index, item] of series.entries()) {
+  for (const [index, item] of liveSeries.entries()) {
     if (!item.band) continue;
     let band = bands.get(item.key);
     if (band) {
@@ -143,7 +147,7 @@ export function updateChart<Row extends object>(figure: Figure, layers: Map<stri
     } else {band = addBand(figure, index); bands.set(item.key, band);}
     band.setVisible(visible(index));
   }
-  for (const [index, item] of series.entries()) {
+  for (const [index, item] of liveSeries.entries()) {
     let layer = layers.get(item.key);
     if (layer) {
       const values = prepared.values.get(item.key)!;
@@ -159,7 +163,7 @@ export function updateChart<Row extends object>(figure: Figure, layers: Map<stri
   }
   // This private figure is owned by the adapter. Keep all bands under its
   // lines, including a band added later, without replacing stable layer IDs.
-  const orderedIds = [...series.flatMap(item => bands.has(item.key) ? [bands.get(item.key)!.id] : []), ...series.map(item => layers.get(item.key)!.id)];
+  const orderedIds = [...liveSeries.flatMap(item => bands.has(item.key) ? [bands.get(item.key)!.id] : []), ...liveSeries.map(item => layers.get(item.key)!.id)];
   const order = new Map(orderedIds.map((id, index) => [id, index]));
   figure.spec.layers.sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
   figure.setTheme(theme); figure.setSize({height}); figure.setTitle(title);
@@ -173,5 +177,6 @@ export function updateChart<Row extends object>(figure: Figure, layers: Map<stri
   }
   const committed = maxPoints !== undefined && (dataChanged || axesChanged || streamingChanged) ? retainedData(figure, layers, bands, prepared, horizontal) : prepared;
   updates.set(figure, {data, schema, axes, visibility: visibilityKey, prepared: committed, maxPoints});
-  return {empty: committed.empty, dataChanged, streamingChanged};
+  const finiteOffset = maxPoints !== undefined && (dataChanged || streamingChanged) ? lastFiniteOffset(committed.values) : Infinity;
+  return {empty: committed.empty, dataChanged, streamingChanged, finiteOffset};
 }

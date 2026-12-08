@@ -52,6 +52,34 @@ describe('statistical facade and transactions',()=>{
     b.setOptions({showfliers:false});expect(b.spec.options).toMatchObject({showfliers:false});
     expect(()=>b.setOptions({orientation:'horizontal'})).toThrow(/orientation/);
   });
+  it('charges the final set of boxplot sources and leaves rejected updates untouched',()=>{
+    const f=new Figure({runtime:{maxSourceBytes:48}}),box=f.boxplot([[1,2],[3,4]]);
+    const removed=box.spec.data.g1,before=f.snapshot(),originalBuffers=buffers(f);
+    expect(()=>box.setData({groups:[[5,6,7,8,9,10]],labels:['new']})).toThrow(/Sources require 56 bytes/);
+    expect(f.snapshot()).toEqual(before);
+    expect(buffers(f)).toEqual(originalBuffers);
+
+    box.setData({groups:[[5,6,7,8,9]],labels:['new']});
+    expect(f.diagnostics().sourceBytes).toBe(48);
+    expect(data(f,box.spec.data.g0)).toEqual([5,6,7,8,9]);
+    expect(f.registry.has(removed)).toBe(false);
+    f.close();
+  });
+  it('charges removed boxplot groups still referenced by another layer after import',()=>{
+    const source=new Figure(),first=source.boxplot([[1,2],[3,4]]),second=source.boxplot([[5]]);
+    const snapshot=source.snapshot(),shared=first.spec.data.g1;
+    snapshot.figure.layers[1].data.g0=shared;
+    snapshot.sources=snapshot.sources.filter(entry=>entry.id!==second.spec.data.g0);
+    const f=new Figure({runtime:{maxSourceBytes:64}});
+    f.applySnapshot(snapshot,buffers(source));
+    const box=f.spec.layers[0],before=f.snapshot();
+    expect(()=>f.updateData(box,{groups:[[5,6,7,8,9]]})).toThrow(/Sources require 72 bytes/);
+    expect(f.snapshot()).toEqual(before);
+    f.updateData(box,{groups:[[5,6,7,8]]});
+    expect(f.diagnostics().sourceBytes).toBe(64);
+    expect(data(f,f.spec.layers[1].data.g0)).toEqual([3,4]);
+    source.close();f.close();
+  });
   it('rejects log on statistical layers and avoids mutation on view restore',()=>{
     const f=new Figure();f.hist([1,2]);const before=f.snapshot();
     expect(()=>f.setView({yScale:'log'})).toThrow(/linear/);expect(f.snapshot()).toEqual(before);

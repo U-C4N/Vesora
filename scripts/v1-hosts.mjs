@@ -13,7 +13,7 @@ await mkdir(output, {recursive: true});
 const release = await loadRelease(directory, {packagesOnly: true});
 const python = process.env.VESORA_PYTHON ?? (existsSync('.venv/Scripts/python.exe') ? resolve('.venv/Scripts/python.exe') : 'python');
 const target = resolve(output, 'installed-python');
-const env = {...process.env, VESORA_INSTALL_TARGET: target, VESORA_V1_OUTPUT: output, PYTHONPATH: target, PYTHONUTF8: '1'};
+const env = {...process.env, VESORA_INSTALL_TARGET: target, VESORA_EXPECTED_VERSION: release.identity.python, VESORA_V1_OUTPUT: output, PYTHONPATH: target, PYTHONUTF8: '1'};
 execFileSync(python, ['-m', 'pip', 'install', '--no-deps', '--no-compile', '--no-index', '--target', target, resolve(directory, `vesora-${release.identity.python}-py3-none-any.whl`)], {cwd: output, env, windowsHide: true, stdio: 'inherit', timeout: 45000});
 execFileSync(python, [resolve(root, 'scripts/v1-host-probe.py')], {cwd: output, env, windowsHide: true, stdio: 'inherit', timeout: 60000});
 const server = spawn(python, [resolve(root, 'scripts/v1-jupyter-server.py')], {cwd: output, env, windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe']});

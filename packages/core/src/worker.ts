@@ -23,7 +23,7 @@ export type WorkerRequest =
   | {type:'selection';requestId:number;key:string;xId:string;yId:string;bounds:Bounds;colorId?:string}
   | {type: 'band'; requestId: number; key: string; xId: string; lowerId: string; upperId: string; query: Query}
   | {type: 'statistics'; requestId: number; key: string; layer: LayerSpec}
-  | {type: 'advanced'; requestId: number; key: string; layer: LayerSpec}
+  | {type: 'advanced'; requestId: number; key: string; layer: LayerSpec; timelineSlots?: number[]}
   | {type: 'linked'; requestId: number; key: string; link: SelectionLinkSpec; layers: LayerSpec[]; baseline: PreparedStatistics}
   | {type: 'selected-scatter'; requestId: number; key: string; xId: string; yId: string; mask: Uint8Array; query: Query}
   | {type: 'cancel'; requestId: number}
@@ -93,8 +93,8 @@ scope.onmessage = (event: MessageEvent<WorkerRequest>): void => {
       // message can replace another group's source without changing this task's
       // immutable source/version snapshot.
       const captured: DataStore = new Map(task.ids.map(id => [id, registry.get(id)]));
-      function* advancedSteps():Generator<void,PreparedAdvanced>{yield;return prepareAdvanced((message as Extract<WorkerRequest,{type:'advanced'}>).layer,captured);}
-      const steps = message.type==='advanced'?advancedSteps():message.type==='selection'?selectionSteps(captured.get(message.xId)!.values,captured.get(message.yId)!.values,message.bounds,message.colorId?captured.get(message.colorId)!.values:undefined):message.type === 'statistics' ? statisticsSteps(message.layer as Parameters<typeof statisticsSteps>[0], captured)
+      function* advancedSteps(request:Extract<WorkerRequest,{type:'advanced'}>):Generator<void,PreparedAdvanced>{yield;return prepareAdvanced(request.layer,captured,request.timelineSlots);}
+      const steps = message.type==='advanced'?advancedSteps(message):message.type==='selection'?selectionSteps(captured.get(message.xId)!.values,captured.get(message.yId)!.values,message.bounds,message.colorId?captured.get(message.colorId)!.values:undefined):message.type === 'statistics' ? statisticsSteps(message.layer as Parameters<typeof statisticsSteps>[0], captured)
         : message.type === 'linked' ? linkedSteps(message.link, message.layers, captured, message.baseline)
           : message.type === 'band' ? bandSteps(captured.get(message.xId)!.values, captured.get(message.lowerId)!.values, captured.get(message.upperId)!.values, message.query)
           : message.type === 'selected-scatter' ? maskedScatterSteps(captured.get(message.xId)!.values, captured.get(message.yId)!.values, message.mask, message.query)

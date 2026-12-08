@@ -199,6 +199,105 @@ def test_partial_update_is_atomic_and_preserves_color():
         layer.set_style(size=2)
 
 
+@pytest.mark.parametrize("method,dims", [
+    ("plot", 2), ("scatter", 2), ("plot3d", 3), ("scatter3d", 3), ("surface", 3),
+])
+@pytest.mark.parametrize("spelling", ["color", "values"])
+def test_explicit_none_removes_scalar_colors_atomically(method, dims, spelling):
+    fig = vs.Figure()
+    is_grid = method == "surface"
+    coordinates = [[0, 1]] * dims
+    colors = [[5, 6], [7, 8]] if is_grid else [5, 6]
+    if is_grid:
+        coordinates[-1] = [[0, 1], [2, 3]]
+    layer = getattr(fig, method)(*coordinates, values=colors)
+    layer.set_semantics({"color": {"unit": "K"}, "x": {"unit": "s"}})
+    color_id = source_data(fig, "color")[0]["id"]
+    publications = []
+    fig._listeners.append(lambda: publications.append(fig.snapshot()))
+    before = fig._frozen_transfer()
+    with pytest.raises(ValueError):
+        layer.set_data(x=[2], **{spelling: None})
+    assert fig._frozen_transfer() == before and not publications
+    y_before = source_data(fig, "y")
+    layer.set_data(x=[2, 3], **{spelling: None})
+    assert source_data(fig, "x")[2] == [2, 3]
+    assert source_data(fig, "y") == y_before
+    assert layer.get_semantics() == {"x": {"unit": "s"}}
+    assert len(publications) == 1
+    assert "color" not in publications[0]["figure"]["layers"][0]["data"]
+    assert color_id not in {source["id"] for source in publications[0]["sources"]}
+    layer.set_data(values=colors)
+    layer.set_data(*coordinates)
+    assert source_data(fig, "color")[2] == ([5, 6, 7, 8] if is_grid else [5, 6])
+    layer.set_data(*coordinates, **{spelling: None})
+    assert "color" not in fig.snapshot()["figure"]["layers"][0]["data"]
+
+
+@pytest.mark.parametrize("projection", ["ternary", "parallel"])
+@pytest.mark.parametrize("constraint", ["sharex", "sharey", "annotation_first", "projection_first"])
+def test_special_projection_contract_is_atomic(projection, constraint):
+    shared = {constraint: True} if constraint in ("sharex", "sharey") else {}
+    fig = vs.subplots(1, 2, **shared)
+    panel = fig.panel(0, 1)
+    fig.panel(0, 0).text(0, 0, "Cartesian note")
+
+    def add_projection():
+        if projection == "ternary":
+            panel.ternary([1], [0], [0])
+        else:
+            panel.parallel_coordinates({"a": [1], "b": [2]})
+
+    if constraint == "annotation_first":
+        panel.axhline(1)
+    if constraint == "projection_first":
+        add_projection()
+    before = fig._frozen_transfer()
+    with pytest.raises(ValueError, match="projection"):
+        if constraint == "projection_first":
+            panel.text(0, 0, "note")
+        else:
+            add_projection()
+    assert fig._frozen_transfer() == before
+
+
+@pytest.mark.parametrize("family,axis", [
+    ("event_timeline", "x"), ("ecdf", "x"), ("errorbar", "x"), ("errorbar", "y"),
+])
+@pytest.mark.parametrize("configure_first", [True, False])
+def test_calendar_validation_covers_advanced_endpoint_channels(family, axis, configure_first):
+    fig = vs.Figure()
+
+    def add_layer():
+        if family == "event_timeline":
+            return fig.event_timeline([{"start": 0, "end": 1e20}])
+        if family == "ecdf":
+            return fig.ecdf([1e20])
+        return fig.errorbar([0], [0], **{axis + "_lower": [-1e20], axis + "_upper": [0]})
+
+    if configure_first:
+        fig.set_axes(**{axis + "scale": "time"})
+    else:
+        add_layer()
+    before = fig._frozen_transfer()
+    with pytest.raises(ValueError, match="Date range"):
+        if configure_first:
+            add_layer()
+        else:
+            fig.set_axis_format(axis, {"kind": "date", "timeZone": "UTC"})
+    assert fig._frozen_transfer() == before
+
+
+def test_calendar_validation_rejects_invalid_event_update_before_publication():
+    fig = vs.Figure()
+    layer = fig.event_timeline([{"start": 0, "end": 1}])
+    fig.set_axes(xscale="time")
+    before = fig._frozen_transfer()
+    with pytest.raises(ValueError, match="Date range"):
+        layer.set_data(end=[1e20])
+    assert fig._frozen_transfer() == before
+
+
 def test_grids_dimensions_and_nonfinite_values():
     fig = vs.Figure()
     fig.heatmap([[math.nan]])

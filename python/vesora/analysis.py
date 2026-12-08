@@ -1,10 +1,11 @@
 """Explicit run alignment and stable observation identities; no inferred joins."""
 from __future__ import annotations
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 import copy
 import json
 import math
+import sys
 from typing import Any
 
 from .advanced import vector, number
@@ -189,17 +190,91 @@ def validate_groups(figure: Any, groups: Any) -> list[dict[str, Any]]:
     return result
 
 
-def _advanced_membership(figure: Any, layer: dict[str, Any], bounds: dict[str, Any]) -> list[int]:
-    """Complete source membership for the shared renderer's inclusive mark bounds.
+def _histogram_membership(figure: Any, layer: dict[str, Any], *, bounds=None, indices=()) -> list[int]:
+    """Resolve count, density and cumulative bins to the samples in their own interval."""
+    samples = figure._sources[layer["data"]["samples"]][1]
+    options = layer["options"]
+    bins = options["bins"]
+    if isinstance(bins, int):
+        if "range" in options:
+            low, high = options["range"]
+        else:
+            low, high = math.inf, -math.inf
+            for value in samples:
+                if math.isfinite(value):
+                    low, high = min(low,value), max(high,value)
+            if low == math.inf:
+                low, high = 0, 1
+            elif low == high:
+                padding = max(abs(low)*.05, 1)
+                low, high = max(-sys.float_info.max,low-padding), min(sys.float_info.max,high+padding)
+        span = high-low
+        edges = [low]
+        for i in range(1,bins):
+            t = i/bins
+            edges.append(low+span*t if math.isfinite(span) else low*(1-t)+high*t)
+        edges.append(high)
+        if any(a >= b for a,b in zip(edges,edges[1:])):
+            raise ValueError("Histogram edges must be finite and strictly increasing")
+    else:
+        edges = bins
+    count = len(edges)-1
 
-    This prepares no drawing geometry. It evaluates the original row predicate
-    when the transport's mark preview is truncated, retaining tied ECDF rows.
-    """
+    def bin_index(value):
+        if not math.isfinite(value) or not edges[0] <= value <= edges[-1]:
+            return -1
+        return min(count-1, bisect_right(edges,value)-1)
+
+    selected = set(indices)
+    if bounds is not None:
+        counts = [0]*count
+        for value in samples:
+            index = bin_index(value)
+            if index >= 0:
+                counts[index] += 1
+        included, running = sum(counts), 0
+        for i, frequency in enumerate(counts):
+            running += frequency
+            height = running if options["cumulative"] else frequency
+            if options["density"] and included:
+                height /= included
+                if not options["cumulative"]:
+                    width = edges[i+1]-edges[i]
+                    height = height/width if math.isfinite(width) else height/(edges[i+1]/2-edges[i]/2)/2
+            if edges[i] <= bounds["x"][1] and edges[i+1] >= bounds["x"][0] and bounds["y"][0] <= height and bounds["y"][1] >= 0:
+                selected.add(i)
+    return [row for row,value in enumerate(samples) if (index := bin_index(value)) >= 0 and index in selected]
+
+
+def _advanced_membership(figure: Any, layer: dict[str, Any], bounds: dict[str, Any]) -> list[int]:
+    """Intersect the brush with the same projected marks used by the renderer."""
     data = {name: list(figure._sources[source][1]) for name, source in layer["data"].items()}
     kind, options, selected = layer["kind"], layer["options"], set()
-    def intersects(x0, y0, x1=None, y1=None):
+    view = figure._panel_view(layer.get("panelId","main"))
+    def coordinate(axis, value):
+        if view[axis+"Scale"] == "log":
+            return math.log10(value) if value > 0 else -math.inf
+        return value
+    ranges = [[coordinate(axis,v) for v in bounds[axis]] for axis in ("x","y")]
+
+    def intersects(x0, y0, x1=None, y1=None, *, rectangle=False):
         x1, y1 = (x0 if x1 is None else x1), (y0 if y1 is None else y1)
-        return all(math.isfinite(v) for v in (x0, y0, x1, y1)) and min(x0,x1) <= bounds["x"][1] and max(x0,x1) >= bounds["x"][0] and min(y0,y1) <= bounds["y"][1] and max(y0,y1) >= bounds["y"][0]
+        enter, leave = 0., 1.
+        for axis, ends, (low,high) in zip(("x","y"), ((x0,x1),(y0,y1)), ranges):
+            a,b = (coordinate(axis,v) for v in ends)
+            if not math.isfinite(a) or not math.isfinite(b) or max(a,b) < low or min(a,b) > high:
+                return False
+            if rectangle or a == b:
+                continue
+            span = b-a
+            if math.isfinite(span):
+                t0,t1 = (low-a)/span, (high-a)/span
+            else:
+                t0,t1 = (low/2-a/2)/(b/2-a/2), (high/2-a/2)/(b/2-a/2)
+            enter,leave = max(enter,min(t0,t1)), min(leave,max(t0,t1))
+            if enter > leave:
+                return False
+        return True
     if kind == "ecdf":
         samples = data["samples"]
         ordered = sorted((i for i, value in enumerate(samples) if math.isfinite(value)), key=lambda i: (samples[i], i))
@@ -231,7 +306,20 @@ def _advanced_membership(figure: Any, layer: dict[str, Any], bounds: dict[str, A
             previous = (x,y)
         return sorted(selected)
     if kind == "eventTimeline":
-        return [i for i, (x,y,end) in enumerate(zip(data["x"],data["y"],data["end"])) if intersects(x,y-.3,end,y+.3)]
+        panel = layer.get("panelId", "main")
+        shared = figure._spec.get("layout", {}).get("shareY", False)
+        key = "y:shared" if shared else f"y:{panel}"
+        labels = dict.fromkeys(figure._spec.get("categories", {}).get(key, []))
+        for timeline in figure._spec["layers"]:
+            if timeline["kind"] == "eventTimeline" and (shared or timeline.get("panelId", "main") == panel):
+                labels.update(dict.fromkeys(timeline["options"]["lanes"]))
+        positions = {name: i for i, name in enumerate(labels)}
+        slots = [positions[name] for name in options["lanes"]]
+        for i, (start, code, end) in enumerate(zip(data["x"], data["y"], data["end"])):
+            y = slots[int(code)]
+            if intersects(start, y - .3, end, y + .3, rectangle=True):
+                selected.add(i)
+        return sorted(selected)
     if kind == "errorbar":
         for i, (x,y) in enumerate(zip(data["x"],data["y"])):
             if any(not math.isfinite(values[i]) for values in data.values()):
@@ -285,7 +373,7 @@ def _advanced_membership(figure: Any, layer: dict[str, Any], bounds: dict[str, A
 
 class ObservationController:
     def __init__(self, figure: Any, *, dataset_id: str, row_ids: Any, members: Any, id: str | None = None):
-        self.figure, self.id, self._disposed = figure, id or f"observations-{len(figure._spec.get('observationGroups', []))}", False
+        self.figure, self._disposed, self._detached = figure, False, False
         row_ids = _ids(row_ids, "Dataset row IDs")
         canonical = []
         for member in members:
@@ -296,13 +384,31 @@ class ObservationController:
                 raise ValueError("Observation members must belong to this figure")
             canonical.append({"layerId": member.get("layerId", member.get("layer_id", getattr(layer, "id", ""))),
                               "rowIds": list(member.get("rowIds", member.get("row_ids", row_ids)))})
-        group = {"id": self.id, "datasetId": dataset_id, "rowIds": row_ids, "members": canonical, "generation": 0, "sequence": 0}
         with figure._lock:
-            if any(item["id"] == self.id for item in figure._spec.get("observationGroups", [])):
+            groups = figure._spec.get("observationGroups", [])
+            used = {item["id"] for item in groups}
+            suffix = len(used)
+            while f"observations-{suffix}" in used:
+                suffix += 1
+            self.id = f"observations-{suffix}" if id is None else id
+            if self.id in used:
                 raise ValueError("Observation group ID already exists")
-            figure.set_observation_groups([*figure._spec.get("observationGroups", []), group])
-            self._baseline = self._source_token(group)
-        self._unsubscribe = figure.on("selection", self._on_selection)
+            self._group = {"id": self.id, "datasetId": dataset_id, "rowIds": row_ids, "members": canonical, "generation": 0, "sequence": 0}
+            # The figure installs the owner before notifying reentrant change listeners.
+            figure._set_observation_groups([*groups, self._group], owner=self)
+
+    def _attach(self) -> None:
+        self._baseline = self._source_token(self._group)
+        self._serial = self.figure._next_observation_controller
+        self.figure._next_observation_controller += 1
+        self._unsubscribe = self.figure.on("selection", self._on_selection)
+
+    def _matches(self, group: dict[str, Any]) -> bool:
+        return all(self._group[key] == group[key] for key in ("generation", "datasetId", "rowIds", "members"))
+
+    def _detach(self) -> None:
+        self._detached = True
+        self._unsubscribe()
 
     def _source_token(self, group: dict[str, Any]) -> str:
         layers = {layer["id"]: layer for layer in self.figure._spec["layers"]}
@@ -313,6 +419,8 @@ class ObservationController:
     def _current(self) -> dict[str, Any]:
         if self._disposed:
             raise RuntimeError("Observation controller is disposed")
+        if self._detached:
+            raise RuntimeError("STALE_OBSERVATIONS: observation group was removed or replaced")
         self.figure._ensure_open()
         group = next((item for item in self.figure._spec.get("observationGroups", []) if item["id"] == self.id), None)
         if group is None:
@@ -379,7 +487,10 @@ class ObservationController:
             if member is None or layer is None:
                 raise ValueError("Bounds layer must belong to the observation group")
             from .advanced import KINDS
-            if layer["kind"] in KINDS:
+            if layer["kind"] == "hist":
+                rows = _histogram_membership(self.figure, layer, bounds=bounds)
+                self.select_ids([member["rowIds"][i] for i in rows])
+            elif layer["kind"] in KINDS:
                 self.select_ids([member["rowIds"][i] for i in _advanced_membership(self.figure,layer,bounds)])
             else:
                 self.set_predicate({"layerId": layer_id, "ranges": {"x": bounds["x"], "y": bounds["y"]}})
@@ -387,7 +498,7 @@ class ObservationController:
     def query(self, *, offset: int = 0, limit: int = 1000, revision: str | None = None) -> dict[str, Any]:
         with self.figure._lock:
             group = self._current()
-            token = f"{group['generation']}:{group['sequence']}:{self._baseline}"
+            token = f"{self._serial}:{group['generation']}:{group['sequence']}:{self._baseline}"
             if revision is not None and revision != token:
                 raise RuntimeError("STALE_OBSERVATIONS: query revision changed")
             if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 10000:
@@ -400,13 +511,25 @@ class ObservationController:
         if not isinstance(event, dict) or event.get("mode") == "frozen":
             return
         with self.figure._lock:
+            if self._disposed or self._detached:
+                return
             group = self._current()
             member = next((member for member in group["members"] if member["layerId"] == event.get("layerId")), None)
             if member is None:
                 return
             if event.get("sourceKind") in ("cell", "window"):
                 return
-            if event.get("predicate") is not None:
+            if event.get("kind") == "boxes":
+                return
+            if event.get("kind") == "bins":
+                if "bounds" in event:
+                    self.select_bounds(event["layerId"],event["bounds"])
+                elif not event.get("truncated",False):
+                    layer = next(layer for layer in self.figure._spec["layers"] if layer["id"] == event["layerId"])
+                    if layer["kind"] == "hist":
+                        rows = _histogram_membership(self.figure,layer,indices=event.get("indices",()))
+                        self.select_ids([member["rowIds"][i] for i in rows])
+            elif event.get("predicate") is not None:
                 self.set_predicate(event["predicate"])
             elif "bounds" in event:
                 self.select_bounds(event["layerId"], event["bounds"])
@@ -417,12 +540,11 @@ class ObservationController:
         self._commit(None)
 
     def dispose(self) -> None:
-        if self._disposed:
-            return
-        self._disposed = True
-        self._unsubscribe()
-        if not self.figure._closed:
+        with self.figure._lock:
+            if self._disposed or self._detached:
+                return
             self.figure.set_observation_groups([item for item in self.figure._spec.get("observationGroups", []) if item["id"] != self.id])
+            self._disposed = True
 
     remove = dispose
 

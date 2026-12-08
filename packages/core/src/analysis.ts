@@ -3,6 +3,8 @@ import type {DataRegistry} from './data';
 import type {Bounds, DataEntry, FigureSpec, LayerSpec} from './types';
 import {isAdvancedLayer,prepareAdvanced} from './advanced';
 import {selectAdvanced} from './advanced-view';
+import {panelTimelineAxis,timelineSlots} from './timeline-lanes';
+import {histogramRows,prepareStatistics} from './statistics';
 
 export interface ComparisonRun {
   id:string; label?:string; x:ArrayLike<number>; y:ArrayLike<number>;
@@ -110,18 +112,60 @@ export function validateObservationGroups(groups:readonly ObservationGroupSpec[]
 function sourceToken(spec:FigureSpec,registry:Pick<DataRegistry,'get'>,members:ObservationGroupSpec['members']):string {
   return JSON.stringify(members.map(member=>{const layer=spec.layers.find(layer=>layer.id===member.layerId);if(!layer)throw new Error('Observation member was removed');return [layer.id,layer.kind,Object.entries(layer.data).map(([key,id])=>[key,id,registry.get(id).descriptor.version,registry.get(id).descriptor.shape])];}));
 }
+// Controllers belong to a particular figure instance, including when a frozen view
+// uses a private Figure with the same serialized group IDs.
+const controllerState=Symbol.for('@vesora/core/observation-controllers');
+interface ControllerState {owners:Map<string,{group:ObservationGroupSpec;createdAtRevision:number;detach:()=>void}>;nextSerial:number}
+type ControllerFigure=Figure&{[controllerState]?:ControllerState};
+
+function sameDictionary(a:ObservationGroupSpec,b:ObservationGroupSpec):boolean{
+  const sameIds=(left:string[],right:string[])=>left===right||left.length===right.length&&left.every((id,i)=>id===right[i]);
+  return a.generation===b.generation&&a.datasetId===b.datasetId&&sameIds(a.rowIds,b.rowIds)&&
+    a.members.length===b.members.length&&a.members.every((member,i)=>member.layerId===b.members[i].layerId&&sameIds(member.rowIds,b.members[i].rowIds));
+}
+
+export function matchesDisplayedObservationGroup(figure:ControllerFigure,group:ObservationGroupSpec,displayed:ObservationGroupSpec|undefined,revision:number):boolean{
+  if(!displayed||group.id!==displayed.id||!sameDictionary(group,displayed))return false;
+  const owner=Object.hasOwn(figure,controllerState)?figure[controllerState]?.owners.get(group.id):undefined;
+  return !owner||owner.createdAtRevision<=revision;
+}
+
+export function detachReplacedObservationControllers(figure:ControllerFigure,remaining:readonly ObservationGroupSpec[]=[]):void{
+  // Captured figures inherit methods and fields from their live figure.
+  const owners=Object.hasOwn(figure,controllerState)?figure[controllerState]?.owners:undefined;
+  if(!owners?.size)return;
+  const groups=new Map(remaining.map(group=>[group.id,group]));
+  for(const [id,owner] of owners){
+    const next=groups.get(id);
+    if(next&&sameDictionary(owner.group,next))continue;
+    owners.delete(id);
+    owner.detach();
+  }
+}
 /** Stable dictionary identity, complete predicate membership and revision-fenced pages. */
 export function linkObservations(figure:Figure,options:ObservationLinkOptions):ObservationController {
   for(const member of options.members)if(member.layer&&member.layer.figure!==figure)throw new Error('Observation members must belong to the supplied figure');
-  const rowIds=Array.from(options.rowIds),id=options.id??`observations-${figure.spec.observationGroups?.length??0}`;
+  const used=new Set((figure.spec.observationGroups??[]).map(other=>other.id));
+  let suffix=used.size;
+  while(used.has(`observations-${suffix}`))suffix++;
+  const rowIds=Array.from(options.rowIds),id=options.id??`observations-${suffix}`;
   const group:ObservationGroupSpec={id,datasetId:options.datasetId,rowIds,members:options.members.map(member=>({layerId:member.layerId??member.layer?.id??'',rowIds:Array.from(member.rowIds??rowIds)})),generation:0,sequence:0};
-  if(figure.spec.observationGroups?.some(other=>other.id===id))throw new Error('Observation group ID already exists');
+  if(used.has(id))throw new Error('Observation group ID already exists');
   validateObservationGroups([...(figure.spec.observationGroups??[]),group],figure.spec,figure.registry);
-  let disposed=false;
-  figure.setObservationGroups([...(figure.spec.observationGroups??[]),group]);
-  const baseline=sourceToken(figure.spec,figure.registry,group.members),baselineEntries=new Map(group.members.flatMap(member=>Object.values(figure.spec.layers.find(layer=>layer.id===member.layerId)!.data)).map(id=>[id,figure.registry.get(id)]));
+  let disposed=false,detached=false,unsubscribe:(()=>void)|undefined;
+  const ownerFigure:ControllerFigure=figure;
+  if(!Object.hasOwn(ownerFigure,controllerState))ownerFigure[controllerState]={owners:new Map(),nextSerial:0};
+  const state=ownerFigure[controllerState]!,serial=state.nextSerial++;
+  const owner={group,createdAtRevision:figure.acceptedRevision+1,detach:()=>{detached=true;unsubscribe?.();}};
+  // A synchronous change listener can replace this group before the setter returns.
+  state.owners.set(id,owner);
+  try{figure.setObservationGroups([...(figure.spec.observationGroups??[]),group]);}
+  catch(error){if(state.owners.get(id)===owner)state.owners.delete(id);throw error;}
+  const members=detached?[]:group.members;
+  const baseline=sourceToken(figure.spec,figure.registry,members),baselineEntries=new Map(members.flatMap(member=>Object.values(figure.spec.layers.find(layer=>layer.id===member.layerId)!.data)).map(id=>[id,figure.registry.get(id)]));
   const current=():ObservationGroupSpec=>{
-    if(disposed)throw new Error('Observation controller is disposed');figure.snapshot();
+    if(disposed)throw new Error('Observation controller is disposed');
+    if(detached)throw new Error('STALE_OBSERVATIONS: observation group was removed or replaced');
     const entry=figure.spec.observationGroups?.find(entry=>entry.id===id);if(!entry)throw new Error('Observation group was removed');
     if(sourceToken(figure.spec,figure.registry,entry.members)!==baseline||[...baselineEntries].some(([id,before])=>figure.registry.get(id)!==before))throw new Error('STALE_OBSERVATIONS: source rows changed; relink using explicit current row IDs');return entry;
   };
@@ -147,15 +191,36 @@ export function linkObservations(figure:Figure,options:ObservationLinkOptions):O
     if(!bounds||!(['x','y'] as const).every(axis=>Array.isArray(bounds[axis])&&bounds[axis].length===2&&bounds[axis].every(Number.isFinite)&&bounds[axis][0]<=bounds[axis][1]))throw new RangeError('Selection bounds must contain finite ordered x/y ranges');
     const entry=current(),member=entry.members.find(member=>member.layerId===layerId),layer=figure.spec.layers.find(layer=>layer.id===layerId);if(!member||!layer)throw new Error('Bounds layer must belong to the observation group');
     if(layer.kind==='parallelCoordinates')throw new Error('Use source-axis range predicates for parallel coordinates');
-    if(isAdvancedLayer(layer)){const rows=selectAdvanced(prepareAdvanced(layer,figure.registry),bounds);selectIds(rows.map(index=>member.rowIds[index]).filter((id):id is string=>id!==undefined));}
+    if(layer.kind==='hist'){
+      const rows=histogramRows(figure.registry.get(layer.data.samples).values,prepareStatistics(layer,figure.registry),bounds);
+      selectIds(rows.map(index=>member.rowIds[index]));
+    }
+    else if(isAdvancedLayer(layer)){
+      const slots=layer.kind==='eventTimeline'?timelineSlots(layer,panelTimelineAxis(figure.spec,layer.panelId)!):undefined;
+      const rows=selectAdvanced(prepareAdvanced(layer,figure.registry,slots),bounds,figure.panelView(layer.panelId));
+      selectIds(rows.map(index=>member.rowIds[index]).filter((id):id is string=>id!==undefined));
+    }
     else setPredicate({layerId,ranges:{x:bounds.x,y:bounds.y}});
   };
-  const unsubscribe=figure.on('selection',event=>{
+  if(!detached)unsubscribe=figure.on('selection',event=>{
+    if(disposed||detached)return;
     const member=group.members.find(member=>member.layerId===event.layerId);if(!member)return;
     const selection=event as typeof event&{bounds?:Bounds;indices?:number[];sourceIndices?:number[];truncated?:boolean;sourceKind?:string;predicate?:ObservationPredicate;sourceRevision?:number;observationGroupsCommitted?:boolean;mode?:string};
     if(selection.observationGroupsCommitted||selection.mode==='frozen')return;
     if(selection.sourceKind==='cell'||selection.sourceKind==='window')return;
     if(selection.sourceRevision!==undefined&&selection.sourceRevision!==figure.acceptedRevision)return;
+    if(event.kind==='boxes')return;
+    if(event.kind==='bins'){
+      if(selection.bounds){selectBounds(event.layerId,selection.bounds);return;}
+      if(!event.truncated){
+        const layer=figure.spec.layers.find(item=>item.id===event.layerId);
+        if(layer?.kind==='hist'){
+          const rows=histogramRows(figure.registry.get(layer.data.samples).values,prepareStatistics(layer,figure.registry),new Set(event.indices));
+          selectIds(rows.map(index=>member.rowIds[index]));
+        }
+      }
+      return;
+    }
     if(selection.predicate){setPredicate(selection.predicate);return;}
     if(selection.bounds){
       selectBounds(event.layerId,selection.bounds);return;
@@ -166,8 +231,12 @@ export function linkObservations(figure:Figure,options:ObservationLinkOptions):O
   });
   return {id,selectIds,setPredicate,selectBounds,
     query:(options={})=>{
-      const entry=current(),revision=`${entry.generation}:${entry.sequence}:${baseline}`;if(options.revision!==undefined&&options.revision!==revision)throw new Error('STALE_OBSERVATIONS: query revision changed');
+      const entry=current(),revision=`${serial}:${entry.generation}:${entry.sequence}:${baseline}`;if(options.revision!==undefined&&options.revision!==revision)throw new Error('STALE_OBSERVATIONS: query revision changed');
       const offset=options.offset??0,limit=options.limit??1000;if(!Number.isSafeInteger(offset)||offset<0||!Number.isSafeInteger(limit)||limit<1||limit>10000)throw new RangeError('Query offset must be nonnegative and limit from 1 through 10000');
       const ids=entry.selectedIds??entry.rowIds;return {ids:ids.slice(offset,offset+limit),total:ids.length,offset,limit,nextOffset:offset+limit<ids.length?offset+limit:null,revision,active:entry.selectedIds!==undefined};
-    },clear:()=>commit(undefined),dispose:()=>{if(disposed)return;disposed=true;unsubscribe();try{figure.setObservationGroups((figure.spec.observationGroups??[]).filter(entry=>entry.id!==id));}catch(error){if(!(error instanceof Error)||!/closed/i.test(error.message))throw error;}}};
+    },clear:()=>commit(undefined),dispose:()=>{
+      if(disposed||detached)return;
+      figure.setObservationGroups((figure.spec.observationGroups??[]).filter(entry=>entry.id!==id));
+      disposed=true;
+    }};
 }

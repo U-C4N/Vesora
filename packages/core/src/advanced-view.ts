@@ -1,4 +1,4 @@
-import {normalize} from './scales';
+import {normalize,transform} from './scales';
 import type {PreparedAdvanced} from './advanced';
 import type {Bounds, HoverEvent, LayerSpec, ViewSpec} from './types';
 
@@ -43,11 +43,44 @@ export function pickAdvanced(prepared:PreparedAdvanced,layer:LayerSpec,bounds:Bo
   return {kind:cell?'cell':'point',layerId:layer.id,...metadata,index:typeof item.index==='number'?item.index:bestMark.sourceIndex,sourceIndex:bestMark.sourceIndex,chartKind:layer.kind,sourceKind:cell?'cell':Array.isArray(item.sourceIndices)||Array.isArray(item.indices)?'aggregate':'sample',...(bestMark.scalar===undefined?{}:{value:bestMark.scalar})};
 }
 
-export function selectAdvanced(prepared:PreparedAdvanced,bounds:Bounds):number[]{
+type Point=[number,number];
+function segmentIntersects(a:Point,b:Point,bounds:Bounds):boolean{
+  let enter=0,leave=1;
+  for(const [i,range] of [bounds.x,bounds.y].entries()){
+    if(Math.max(a[i],b[i])<range[0]||Math.min(a[i],b[i])>range[1])return false;
+    if(a[i]===b[i])continue;
+    const span=b[i]-a[i];
+    const fraction=(value:number)=>Number.isFinite(span)?(value-a[i])/span:(value/2-a[i]/2)/(b[i]/2-a[i]/2);
+    const lo=fraction(range[0]),hi=fraction(range[1]);
+    enter=Math.max(enter,Math.min(lo,hi));leave=Math.min(leave,Math.max(lo,hi));
+    if(enter>leave)return false;
+  }
+  return true;
+}
+
+/** Edges are straight in projected axis coordinates, including on log axes. */
+export function selectAdvanced(prepared:PreparedAdvanced,bounds:Bounds,view?:Pick<ViewSpec,'xScale'|'yScale'>):number[]{
   const selected=new Set<number>();
+  const project=(x:number,y:number):Point=>[transform(x,view?.xScale),transform(y,view?.yScale)];
+  const projected:Bounds={x:[transform(bounds.x[0],view?.xScale),transform(bounds.x[1],view?.xScale)],y:[transform(bounds.y[0],view?.yScale),transform(bounds.y[1],view?.yScale)]};
+  // A data-space rectangle can extend below a logarithmic axis.
+  if(view?.xScale==='log'&&bounds.x[0]<=0)projected.x[0]=-Infinity;
+  if(view?.yScale==='log'&&bounds.y[0]<=0)projected.y[0]=-Infinity;
+  if(Number.isNaN(projected.x[1])||Number.isNaN(projected.y[1]))return [];
   for(const mark of prepared.marks){
     const b=advancedMarkBounds(mark);
     if(b.x[0]>bounds.x[1]||b.x[1]<bounds.x[0]||b.y[0]>bounds.y[1]||b.y[1]<bounds.y[0])continue;
+    if(mark.kind==='polygon'){
+      const polygon=mark.points.map(([x,y])=>project(x,y));
+      if(polygon.some(p=>!p.every(Number.isFinite)))continue;
+      if(!polygon.some((p,i)=>segmentIntersects(p,polygon[(i+1)%polygon.length],projected))&&
+        !insidePolygon(projected.x[1],projected.y[1],polygon))continue;
+    }else{
+      const a=mark.kind==='point'?project(mark.x,mark.y):project(mark.x0,mark.y0);
+      const end=mark.kind==='point'?a:project(mark.x1,mark.y1);
+      if(!a.every(Number.isFinite)||!end.every(Number.isFinite))continue;
+      if(mark.kind==='segment'&&!segmentIntersects(a,end,projected))continue;
+    }
     const item=prepared.items[mark.itemIndex];
     const indices=Array.isArray(item?.sourceIndices)?item.sourceIndices:Array.isArray(item?.indices)?item.indices:typeof mark.sourceIndex==='number'?[mark.sourceIndex]:typeof item?.index==='number'?[item.index]:[];
     for(const index of indices)if(typeof index==='number')selected.add(index);

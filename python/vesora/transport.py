@@ -16,11 +16,13 @@ ACK_TIMEOUT = 30.0
 class TransferQueue:
     """One immutable in-flight frame and at most 8 MiB of pending appends."""
 
-    def __init__(self, freeze: Callable[[], tuple[Any, list[bytes], Any]], revision: int, transport_version: int = 2):
+    def __init__(self, freeze: Callable[[], tuple[Any, list[bytes], Any]], revision: int, transport_version: int = 2,
+                 *, spectrogram_rows: bool = False):
         if transport_version not in (2, 3):
             raise ValueError("Unsupported streaming transport version")
         self.freeze = freeze
         self.transport_version = transport_version
+        self.spectrogram_rows = transport_version == 3 and spectrogram_rows
         self.revision = revision
         self.last_reset_revision = revision
         self.acknowledged: int | None = None
@@ -34,6 +36,8 @@ class TransferQueue:
 
     def update(self, revision: int, change: dict[str, Any] | None) -> None:
         self.revision = revision
+        if change and change.get("kind") == "spectrogram-rows" and not self.spectrogram_rows:
+            change = None
         if change is None:
             self.last_reset_revision = revision
         if self.needs_snapshot:
@@ -143,7 +147,10 @@ class TransferQueue:
                     for item in update["channels"]:
                         channels.append({**{key: value for key, value in item.items() if key != "buffer"}, "bufferIndex": len(buffers)})
                         buffers.append(item["buffer"])
-                    transaction.append({"layerId": update["layerId"], "channels": channels, "state": copy.deepcopy(update["state"])})
+                    item = {"layerId": update["layerId"], "channels": channels, "state": copy.deepcopy(update["state"])}
+                    if update.get("kind") == "spectrogram-rows":
+                        item["kind"] = "spectrogram-rows"
+                    transaction.append(item)
                 updates.extend(transaction)
                 transactions.append({"revision": change["_revision"], "updates": transaction})
             header.update(type="stream-delta", baseRevision=self.acknowledged)

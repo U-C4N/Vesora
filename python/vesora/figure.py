@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import math
 import re
+import struct
 import threading
 import uuid
 from collections import defaultdict
@@ -318,6 +319,7 @@ class Layer:
             return {channel: copy.deepcopy(sources[data_id]) for channel, data_id in layer["data"].items() if data_id in sources}
 
     def set_data(self, *args: Any, **kwargs: Any) -> Layer:
+        """Replace supplied channels. An explicit color=None or values=None removes scalar colors."""
         if self._spec()["kind"] in _advanced.KINDS:
             self.figure._update_advanced_data(self._spec(), args, kwargs)
             return self
@@ -329,10 +331,12 @@ class Layer:
         with self.figure._lock:
             layer = self._spec()
             self.figure._ensure_unlinked_data(self.id)
-            current = {name: self.figure._sources[data_id][1] for name, data_id in layer["data"].items()}
+            current = self.figure._layer_arrays(layer)
+            if "values" in kwargs:
+                if "color" in kwargs:
+                    raise TypeError("Supply only one of values and color")
+                kwargs["color"] = kwargs.pop("values")
             if not args:
-                if "values" in kwargs:
-                    kwargs["color"] = kwargs.pop("values")
                 unknown = kwargs.keys() - {"x", "y", "z", "color"}
                 if unknown:
                     raise TypeError(f"Unknown data channels: {', '.join(unknown)}")
@@ -343,24 +347,16 @@ class Layer:
             else:
                 arrays = _prepare(layer["kind"], *args, **kwargs)
                 changed = set(arrays)
-                if "color" not in arrays and "color" in current:
+                if "color" not in kwargs and "color" in current:
                     if current["color"].shape != arrays["z" if layer["kind"] == "surface" else "x"].shape:
                         raise ValueError("Update scalar colors when changing the point count")
                     arrays["color"] = current["color"]
             self.figure._validate_layer_candidate(layer, arrays, self.figure._spec.get("categories", {}))
             slices = self.figure._prepare_surface_slices(layer, arrays, changed)
-            for name in changed:
-                array = arrays[name]
-                data_id = layer["data"].get(name, _id("data"))
-                old = self.figure._sources.get(data_id)
-                version = old[0]["version"] + 1 if old else 1
-                layer["data"][name] = data_id
-                self.figure._sources[data_id] = (self.figure._descriptor(data_id, array, version), array)
+            self.figure._commit_layer_arrays(layer, arrays, changed, self.figure._spec.get("categories", {}))
             for target, slice_arrays in slices:
                 self.figure._commit_layer_arrays(target, slice_arrays, set(slice_arrays), self.figure._spec.get("categories", {}))
-            if layer["kind"] == "surface" and "color" in arrays:
-                self.figure._spec["protocolVersion"] = max(self.figure._spec["protocolVersion"], SCENE3D_PROTOCOL_VERSION)
-        self.figure._publish()
+            self.figure._publish()
         return self
 
     def enable_streaming(self, *, max_points: int) -> Layer:
@@ -517,27 +513,40 @@ class Layer:
             count = incoming["y"].size
             if not count:
                 return self
-            if current["y"].size and next(iter(incoming["y"])) <= next(reversed(tuple(current["y"]))):
-                raise ValueError("Spectrogram times must increase across batches")
-            _advanced.regular_cadence([*tuple(current["y"])[-2:], *incoming["y"]])
+            times = current["y"]
+            last_time = struct.unpack_from("<"+times.dtype.code, times.tobytes(), -times.dtype.itemsize)[0] if times.size else None
+            step = _advanced.regular_cadence(incoming["y"], layer.get("spectrogramTimeStep"), last_time)
             end = layer["options"]["sequenceEnd"] + count
-            if end > 2**53 - 1:
+            prior_state = self.figure._streams.get(self.id)
+            if end > 2**53 - 1 or (prior_state is not None and prior_state["revision"] >= 2**53 - 1):
                 raise ValueError("Spectrogram sequence exceeds the safe integer range")
             capacity, width = layer["options"]["maxRows"], current["x"].size
             rows = min(capacity, current["y"].size + count)
             arrays = dict(current)
+            patches = []
             for channel, shape in (("y", (rows,)), ("z", (rows, width))):
+                source_id = layer["data"][channel]
+                version = self.figure._sources[source_id][0]["version"]
+                if version >= 2**53 - 1:
+                    raise ValueError("Spectrogram source version exceeds the safe integer range")
                 byte_limit = math.prod(shape) * current[channel].dtype.itemsize
-                raw = (current[channel].tobytes() + incoming[channel].tobytes())[-byte_limit:] if byte_limit else b""
+                addition = incoming[channel].tobytes()
+                raw = (current[channel].tobytes() + addition)[-byte_limit:] if byte_limit else b""
                 arrays[channel] = NumericData(current[channel].dtype, shape, raw)
+                patches.append({"channel": channel, "sourceId": source_id, "baseVersion": version,
+                                "descriptor": self.figure._descriptor(source_id, incoming[channel], version + 1),
+                                "buffer": addition})
             options = {**layer["options"], "sequenceStart": end - rows, "sequenceEnd": end}
             _advanced.validate("spectrogram", arrays, options)
             self.figure._validate_layer_candidate({**layer, "options": options}, arrays, self.figure._spec.get("categories", {}))
             self.figure._commit_layer_arrays(layer, arrays, {"y", "z"}, self.figure._spec.get("categories", {}))
             layer["options"] = options
+            if step is not None:
+                layer["spectrogramTimeStep"] = step
             state = self.figure._streams.setdefault(self.id, {"streamId": _id("stream"), "maxPoints": capacity, "revision": 0})
             state.update(nextSequence=end, retained=rows, evicted=end-rows, revision=state["revision"]+1)
-        self.figure._publish()
+            change = {"kind": "spectrogram-rows", "layerId": self.id, "channels": patches, "state": state.copy()}
+            self.figure._publish(change if prior_state is not None else None)
         return self
 
     def set_style(self, **style: Any) -> Layer:
@@ -779,6 +788,8 @@ class Figure(_advanced.AdvancedMethods):
         self._last_change: dict[str, Any] | None = None
         self._listeners: list[Callable[[], None]] = []
         self._events: dict[str, list[Callable[[Any], None]]] = defaultdict(list)
+        self._observation_controllers: dict[str, Any] = {}
+        self._next_observation_controller = 0
         self._host = None
         self._window = None
         self._widget = None
@@ -878,8 +889,11 @@ class Figure(_advanced.AdvancedMethods):
         validated = _annotation(kind, values)
         with self._lock:
             self._ensure_open()
-            if self._panel_view(panel_id)["kind"] != "2d":
+            view = self._panel_view(panel_id)
+            if view["kind"] != "2d":
                 raise ValueError("Annotations support 2D figures only")
+            if view.get("projection", "cartesian") != "cartesian":
+                raise ValueError("Cartesian annotations cannot be used on a special projection")
             annotation = {"id": _id("annotation"), "kind": kind, **validated}
             if panel_id != "main":
                 annotation["panelId"] = panel_id
@@ -912,15 +926,32 @@ class Figure(_advanced.AdvancedMethods):
             return copy.deepcopy(self._spec.get("observation"))
 
     def set_observation_groups(self, groups: Any) -> None:
+        self._set_observation_groups(groups)
+
+    def _detach_replaced_observation_controllers(self, groups: Any = ()) -> None:
+        if not self._observation_controllers:
+            return
+        remaining = {group["id"]: group for group in groups}
+        for group_id, owner in tuple(self._observation_controllers.items()):
+            if group_id in remaining and owner._matches(remaining[group_id]):
+                continue
+            del self._observation_controllers[group_id]
+            owner._detach()
+
+    def _set_observation_groups(self, groups: Any, owner: Any = None) -> None:
         from .analysis import validate_groups
         with self._lock:
             self._ensure_open()
             canonical = validate_groups(self, groups)
+            self._detach_replaced_observation_controllers(canonical)
             if canonical:
                 self._spec["observationGroups"] = canonical
             else:
                 self._spec.pop("observationGroups", None)
             self._spec["protocolVersion"] = max(self._spec["protocolVersion"], ADVANCED_PROTOCOL_VERSION)
+            if owner is not None:
+                owner._attach()
+                self._observation_controllers[owner.id] = owner
         self._publish()
 
     def link_observations(self, *, dataset_id: str, row_ids: Any, members: Any, id: str | None = None) -> Any:
@@ -1115,6 +1146,7 @@ class Figure(_advanced.AdvancedMethods):
 
     def _unlink_member(self, layer_id: str) -> None:
         groups = [group for group in self._spec.get("observationGroups", []) if all(member["layerId"] != layer_id for member in group["members"])]
+        self._detach_replaced_observation_controllers(groups)
         if groups:
             self._spec["observationGroups"] = groups
         else:
@@ -1205,10 +1237,18 @@ class Figure(_advanced.AdvancedMethods):
                 arrays = (overrides or {}).get(layer["id"])
                 if arrays is None:
                     arrays = self._layer_arrays(layer)
-                for axis in "xy":
-                    if axis in calendar_axes and axis in arrays:
-                        if any(math.isfinite(value) and abs(value) > 8.64e15 for value in arrays[axis]):
-                            raise ValueError("Time coordinates must be epoch milliseconds within the JavaScript Date range")
+                for axis in calendar_axes:
+                    if layer["kind"] == "ecdf" and axis == "x":
+                        channels = ("samples",)
+                    elif layer["kind"] == "eventTimeline" and axis == "x":
+                        channels = ("x", "end")
+                    elif layer["kind"] == "errorbar":
+                        channels = (axis, axis + "Lower", axis + "Upper")
+                    else:
+                        channels = (axis,)
+                    if any(math.isfinite(value) and abs(value) > 8.64e15
+                           for channel in channels for value in arrays.get(channel, ())):
+                        raise ValueError("Time coordinates must be epoch milliseconds within the JavaScript Date range")
             if layer["kind"] in ("hist", "boxplot"):
                 if view["kind"] != "2d" or view["xScale"] != "linear" or view["yScale"] != "linear":
                     raise ValueError("Statistical layers require linear 2D axes")
@@ -1228,6 +1268,12 @@ class Figure(_advanced.AdvancedMethods):
                 if categorical and (view["kind"] != "2d" or view[axis + "Scale"] != "linear"):
                     raise ValueError("Categorical axes require a linear 2D view")
         for panel_id, view in views.items():
+            if view.get("projection", "cartesian") != "cartesian":
+                layout = self._spec.get("layout", {})
+                if layout.get("shareX") or layout.get("shareY"):
+                    raise ValueError("Special projections cannot share Cartesian axes")
+                if any(item.get("panelId", "main") == panel_id for item in self._spec.get("annotations", [])):
+                    raise ValueError("Cartesian annotations cannot be used on a special projection")
             for axis in "xy":
                 if self._category_key(panel_id, axis) in categories and (view["kind"] != "2d" or view[axis + "Scale"] != "linear"):
                     raise ValueError("Categorical axes require a linear 2D view")
@@ -1416,7 +1462,7 @@ class Figure(_advanced.AdvancedMethods):
         style = _style({name: supplied.pop(name) for name in list(supplied) if name in style_names})
         if style.keys() & {"shading", "wireframe"}:
             raise ValueError("shading and wireframe are surface-only styles")
-        arrays, canonical = _advanced.prepare(kind, args, supplied)
+        arrays, canonical, time_step = _advanced.prepare(kind, args, supplied)
         with self._lock:
             self._ensure_open()
             view = self._panel_view(panel_id)
@@ -1434,6 +1480,8 @@ class Figure(_advanced.AdvancedMethods):
                 views[panel_id].pop("projection", None)
             layer_id = _id("layer")
             layer = {"id": layer_id, "kind": kind, "data": {}, "style": style, "visible": True, "options": canonical}
+            if time_step is not None:
+                layer["spectrogramTimeStep"] = time_step
             if panel_id != "main":
                 layer["panelId"] = panel_id
             self._validate_axis_contract([*self._spec["layers"], layer], self._spec.get("categories", {}), views,
@@ -1458,6 +1506,7 @@ class Figure(_advanced.AdvancedMethods):
             self._ensure_unlinked_data(layer["id"])
             kind = layer["kind"]
             current, options = self._layer_arrays(layer), copy.deepcopy(layer["options"])
+            time_step = layer.get("spectrogramTimeStep")
             incoming = dict(values)
             if kind == "eventTimeline" and "events" in incoming:
                 if args or len(incoming) != 1:
@@ -1475,7 +1524,7 @@ class Figure(_advanced.AdvancedMethods):
                         options[channel] = current[channel]
                 if kind == "spectrogram":
                     options.pop("sequenceStart", None); options.pop("sequenceEnd", None)
-                arrays, options = _advanced.prepare(kind, args, options)
+                arrays, options, time_step = _advanced.prepare(kind, args, options)
                 changed = set(arrays)
             else:
                 for alias, canonical in (("x_lower", "xLower"), ("x_upper", "xUpper"), ("y_lower", "yLower"), ("y_upper", "yUpper")):
@@ -1492,12 +1541,17 @@ class Figure(_advanced.AdvancedMethods):
                     arrays["z"] = NumericData(arrays["z"].dtype, (arrays["y"].size, arrays["x"].size), arrays["z"].tobytes())
                 if kind == "spectrogram":
                     options.update(sequenceStart=0, sequenceEnd=arrays["y"].size)
-                    arrays, options = _advanced.prepare(kind, (arrays["y"], arrays["x"], arrays["z"]), options)
+                    arrays, options, time_step = _advanced.prepare(kind, (arrays["y"], arrays["x"], arrays["z"]), options,
+                                                                  time_step=None if "y" in incoming else time_step)
                     changed.update(("y", "z"))
             self._validate_layer_candidate({**layer, "options": options}, arrays, self._spec.get("categories", {}))
             self._commit_layer_arrays(layer, arrays, changed, self._spec.get("categories", {}))
             layer["options"] = options
             if kind == "spectrogram":
+                if time_step is None:
+                    layer.pop("spectrogramTimeStep", None)
+                else:
+                    layer["spectrogramTimeStep"] = time_step
                 self._streams[layer["id"]] = {"streamId": _id("stream"), "maxPoints": options["maxRows"],
                     "nextSequence": options["sequenceEnd"], "revision": 0, "retained": arrays["y"].size,
                     "evicted": options["sequenceStart"]}
@@ -1591,7 +1645,9 @@ class Figure(_advanced.AdvancedMethods):
                     if axis in incoming:
                         # The y-only positional path was already encoded above.
                         arrays[axis] = incoming[axis] if args and len(args) == 1 else self._coordinate(incoming[axis], axis, panel_id, categories, categorical)
-                if "color" in incoming:
+                if "color" in incoming and incoming["color"] is None:
+                    arrays.pop("color", None)
+                elif "color" in incoming:
                     arrays["color"] = _statistics.vector(incoming["color"], "color")
                 elif args and "color" in arrays and arrays["color"].shape != arrays["x"].shape:
                     raise ValueError("Update scalar colors when changing the point count")
@@ -1665,7 +1721,7 @@ class Figure(_advanced.AdvancedMethods):
             self._commit_layer_arrays(layer, arrays, changed, categories)
             if streaming:
                 self._reset_stream(layer, arrays, streaming["maxPoints"])
-        self._publish()
+            self._publish()
 
     def plot(self, *args: Any, **style: Any) -> Layer:
         return self._add("line", args, style)
@@ -2033,9 +2089,13 @@ class Figure(_advanced.AdvancedMethods):
         return path
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        from . import _release_current_figure
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            _release_current_figure(self)
+            self._detach_replaced_observation_controllers()
         if self._window is not None:
             self._window.close()
         if self._widget is not None:
@@ -2047,13 +2107,15 @@ class Figure(_advanced.AdvancedMethods):
         self._streams.clear()
         self._stream_last_x.clear()
         self._emit("close", None)
+        self._events.clear()
 
     def _ensure_widget(self) -> Any:
-        self._ensure_open()
-        from .notebook import make_widget
-        if self._widget is None or getattr(self._widget, "_vesora_closed", False):
-            self._widget = make_widget(self)
-        return self._widget
+        with self._lock:
+            self._ensure_open()
+            from .notebook import make_widget
+            if self._widget is None or getattr(self._widget, "_vesora_closed", False):
+                self._widget = make_widget(self)
+            return self._widget
 
     def _repr_mimebundle_(self, **kwargs: Any) -> Any:
         return self._ensure_widget()._repr_mimebundle_(**kwargs)

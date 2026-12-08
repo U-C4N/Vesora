@@ -5,6 +5,29 @@ import type {StreamState} from '../../packages/core/src/types';
 const stream=(end:number,retained=3,id='one'):StreamState=>({streamId:id,maxPoints:3,nextSequence:end,retained,evicted:end-retained,revision:end});
 const rows=(first:number,end:number)=>Array.from({length:end-first},(_,i)=>({id:first+i}));
 describe('application rows follow displayed stream windows',()=>{
+  it('does not revisit every retained batch when appending or pinning one new row',()=>{
+    const ledger=new RetainedRows<{id:number}>();
+    let reads=0;
+    // Track inspection of the historical row buffers, including copies retained by slice().
+    function tracked(batch:{id:number}[]):{id:number}[] {
+      return new Proxy(batch,{get(target,key,receiver){
+        if(key==='slice')return (start?:number,end?:number)=>tracked(target.slice(start,end));
+        if(key==='length'||typeof key==='string'&&/^\d+$/.test(key))reads++;
+        return Reflect.get(target,key,receiver);
+      }});
+    }
+    const state=(end:number)=>({...stream(end,Math.min(end,512)),maxPoints:512});
+    ledger.replace([],{a:state(0)});
+    for(let i=0;i<512;i++)ledger.append(tracked([{id:i}]),state(i),{a:state(i+1)});
+    ledger.pin('displayed',{a:state(512)});
+    reads=0;
+    ledger.append([{id:512}],state(512),{a:state(513)});
+    ledger.pin('pending',{a:state(513)});
+    ledger.pin('displayed',{a:state(513)});
+    expect(reads).toBeLessThan(16);
+    expect(ledger.row('one',0)).toBeUndefined();
+    expect(ledger.retainedReferences).toBe(512);
+  });
   it('keeps an evicted displayed sample while accepted data advances',()=>{
     const ledger=new RetainedRows<{id:number}>(),initial=rows(0,3);
     ledger.replace(initial,{a:stream(3)});ledger.pin('displayed',{a:stream(3)});

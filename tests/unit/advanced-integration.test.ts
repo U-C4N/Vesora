@@ -10,6 +10,15 @@ import type {SnapshotLease} from '../../packages/core/src/snapshot-store';
 import type {WorkerRequest,WorkerResponse} from '../../packages/core/src/worker';
 
 describe('advanced completed-source integration',()=>{
+  it('tests a filled polygon against the actual brush, including containment and boundary contact',()=>{
+    const fig=figure(),layer=fig.contourf([0,10],[0,10],[[0,0],[0,0]],{levels:[1]});
+    const p=prepareAdvanced(layer.spec,fig.registry);
+    // The lower triangle (0,0) → (10,0) → (10,10) owns grid corners 0, 1, 3.
+    expect(selectAdvanced(p,{x:[8,9],y:[1,2]})).toEqual([0,1,3]);
+    expect(selectAdvanced(p,{x:[9,10],y:[0,0]})).toEqual([0,1,3]);
+    expect(selectAdvanced(p,{x:[-1,11],y:[-1,11]})).toEqual([0,1,2,3]);
+    fig.close();
+  });
   it('picks the right-continuous tied point at an ECDF corner and preserves full membership behind bounded hover previews',()=>{
     const fig=figure(),layer=fig.ecdf([...new Array(12001).fill(1),2,3]),p=prepareAdvanced(layer.spec,fig.registry),bounds={x:[0,4] as [number,number],y:[0,1] as [number,number]},rect={left:0,top:0,width:400,height:300};
     const probability=12001/12003,hit=pickAdvanced(p,layer.spec,bounds,fig.spec.view,rect,100,(1-probability)*300)!;

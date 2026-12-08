@@ -13,7 +13,7 @@ export type AdvancedMark = (
   | {kind:'polygon';points:[number,number][]}
 ) & {itemIndex:number;sourceIndex?:number;role:string;scalar?:number;pixelSize?:number};
 export interface AdvancedItem {index:number;sourceIndex?:number;[key:string]:unknown}
-export interface PreparedAdvanced {kind:AdvancedKind;layerId:string;bounds:Bounds;marks:AdvancedMark[];items:AdvancedItem[];info:RepresentationInfo; colorDomain?:Domain;axes?:Array<{key:string;label:string;domain:Domain;scale:'linear'|'log';reverse?:boolean}>}
+export interface PreparedAdvanced {kind:AdvancedKind;layerId:string;bounds:Bounds;marks:AdvancedMark[];items:AdvancedItem[];info:RepresentationInfo; colorDomain?:Domain;timelineSlots?:number[];axes?:Array<{key:string;label:string;domain:Domain;scale:'linear'|'log';reverse?:boolean}>}
 export interface ECDFQueryOptions {probability?:number;threshold?:number}
 export interface ECDFQueryResult {
   count:number;omitted:number;quantile?:number|null;
@@ -106,10 +106,20 @@ export function advancedChannels(kind:AdvancedKind,values:Record<string,NumericA
   if(kind==='ternary')return ['a','b','c'];return ['x','y'];
 }
 function increasing(values:NumericArray,name:string):void{for(let i=0;i<values.length;i++)if(!Number.isFinite(values[i])||i>0&&values[i]<=values[i-1])throw new Error(`${name} must be finite and strictly increasing`);}
-export function validateSpectrogramCadence(time:ArrayLike<number>,previous?:ArrayLike<number>):void{
-  const prefix=previous?Array.from(previous).slice(-2):[],values=[...prefix,...Array.from(time)];
-  if(values.length<3)return;const step=values[1]-values[0];
-  for(let i=2;i<values.length;i++){const expected=values[i-1]+step,tolerance=Math.max(1,Math.abs(expected),Math.abs(values[i]))*Number.EPSILON*16+Math.abs(step)*1e-9;if(Math.abs(values[i]-expected)>tolerance)throw new Error('Spectrogram time cadence must be regular; represent missing hops with explicit NaN rows');}
+export function validateSpectrogramCadence(time:ArrayLike<number>,step?:number,previous?:number):number|undefined{
+  if(step!==undefined)positive(step,'Spectrogram time cadence');
+  for(let i=0;i<time.length;i++){
+    const value=time[i];
+    if(previous!==undefined){
+      if(step===undefined){step=value-previous;positive(step,'Spectrogram time cadence');}
+      const expected=previous+step;
+      const roundoff=Math.max(Math.abs(expected),Math.abs(value))*Number.EPSILON*16+step*1e-9;
+      const tolerance=Math.min(step/2,roundoff);
+      if(!Number.isFinite(expected)||Math.abs(value-expected)>tolerance)throw new Error('Spectrogram time cadence must be regular; represent missing hops with explicit NaN rows');
+    }
+    previous=value;
+  }
+  return step;
 }
 export function validateAdvancedData(layer:LayerSpec,v:Record<string,NumericArray>,view?:ViewSpec):void {
   const kind=layer.kind as AdvancedKind,o=advancedOptions(kind,layer.options),keys=advancedChannels(kind,v,o);
@@ -123,7 +133,7 @@ export function validateAdvancedData(layer:LayerSpec,v:Record<string,NumericArra
     increasing(v.x,'Grid x');increasing(v.y,'Grid y');
     if(kind==='spectrogram'){
       const s=o as SpectrogramSpecOptions;if(v.y.length>s.maxRows||s.sequenceEnd-s.sequenceStart!==v.y.length)throw new Error('Spectrogram retained rows must match its sequence interval');
-      validateSpectrogramCadence(v.y);
+      validateSpectrogramCadence(v.y,layer.spectrogramTimeStep);
       if(view&&view.yScale==='log')throw new Error('Spectrogram time requires a linear or time y scale');
       if(s.valueScale==='db'&&v.z.some(value=>Number.isFinite(value)&&value<0))throw new Error('dB power inputs must be nonnegative');
     }
@@ -177,7 +187,7 @@ function clipScalar(points:ScalarVertex[],bound:number,above:boolean):ScalarVert
 }
 
 /** Pure preparation retains source ordinals; derived vertices never replace raw data. */
-export function prepareAdvanced(layer:LayerSpec,registry:DataRegistry|DataStore):PreparedAdvanced {
+export function prepareAdvanced(layer:LayerSpec,registry:DataRegistry|DataStore,timelineSlots?:number[]):PreparedAdvanced {
   const store=registry instanceof DataRegistry?registry.store:registry,v=read(store,layer);validateAdvancedData(layer,v);
   const o=layer.options as AdvancedSpecOptions,kind=layer.kind as AdvancedKind;
   const total=kind==='ecdf'?v.samples.length:kind==='spectrogram'||kind==='contour'?v.z.length:kind==='parallelCoordinates'?v.c0.length:kind==='ternary'?v.a.length:v.x.length,p=result(layer,total);
@@ -204,8 +214,15 @@ export function prepareAdvanced(layer:LayerSpec,registry:DataRegistry|DataStore)
   if(kind==='eventTimeline'){
     const options=o as EventTimelineSpecOptions;
     for(let k=0;k<total;k++){const i=item({index:k,sourceIndex:k,start:v.x[k],end:v.end[k],lane:options.lanes[v.y[k]],label:options.labels[k],eventId:options.eventIds[k]});
-      if(v.x[k]===v.end[k])segment(v.x[k],v.y[k]-.3,v.x[k],v.y[k]+.3,i,'event');else p.marks.push({kind:'rect',x0:v.x[k],x1:v.end[k],y0:v.y[k]-.3,y1:v.y[k]+.3,itemIndex:i,sourceIndex:k,role:'event'});
-    }p.info.valid=total;finalize(p);p.bounds.y=[-.5,options.lanes.length-.5];return p;
+      const y=timelineSlots?.[v.y[k]]??v.y[k];
+      if(v.x[k]===v.end[k])segment(v.x[k],y-.3,v.x[k],y+.3,i,'event');else p.marks.push({kind:'rect',x0:v.x[k],x1:v.end[k],y0:y-.3,y1:y+.3,itemIndex:i,sourceIndex:k,role:'event'});
+    }
+    p.info.valid=total;finalize(p);
+    if(timelineSlots){
+      p.timelineSlots=timelineSlots;
+      p.bounds.y=[timelineSlots.reduce((a,b)=>Math.min(a,b))-.5,timelineSlots.reduce((a,b)=>Math.max(a,b))+.5];
+    }else p.bounds.y=[-.5,options.lanes.length-.5];
+    return p;
   }
   if(kind==='contour'){
     const options=o as ContourSpecOptions,levels=options.levels;p.info.exact=false;p.info.method='deterministic triangle-grid scalar interpolation; masked cells omitted';

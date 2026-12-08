@@ -2,11 +2,11 @@ import {DataRegistry,toNumericArray,validateDescriptor,describeData} from './dat
 import {validateDomain} from './scales';
 import {ADVANCED_KINDS,advancedOptions,contourLevels,isAdvancedLayer,validateAdvancedData,validateSpectrogramCadence} from './advanced';
 import type {AdvancedKind,AdvancedSpecOptions,ECDFSpecOptions,SpectrogramSpecOptions,EventTimelineSpecOptions,ErrorbarSpecOptions,ContourSpecOptions,QuiverSpecOptions,ParallelAxisSpec,ParallelSpecOptions,ParetoSpecOptions,PhaseSpecOptions,TernarySpecOptions} from './types';
-import {validateObservationGroups} from './analysis';
+import {detachReplacedObservationControllers,validateObservationGroups} from './analysis';
 import type {ObservationGroupSpec} from './analysis';
 import {parseColor} from './color';
 import {FigureView} from './view';
-import {captureObservation,SnapshotStore} from './snapshot-store';
+import {captureObservation,displayedFrame,SnapshotStore} from './snapshot-store';
 import type {SnapshotLease} from './snapshot-store';
 import type {AppendOptions,InspectionState} from './types';
 import {validateSelectionLink} from './linked';
@@ -568,10 +568,10 @@ export class Figure {
     if(panelId!=='main')layer.panelId=panelId;
     this.updateData(layer,data,false);view.kind=dimension;this.spec.layers.push(layer);if(notify)this.changed();return new Layer(this,layer.id);
   }
-  private addAdvanced(panelId:string,kind:AdvancedKind,data:Record<string,unknown>,style:LayerStyle,options:AdvancedSpecOptions):Layer{
+  private addAdvanced(panelId:string,kind:AdvancedKind,data:Record<string,unknown>,style:LayerStyle,options:AdvancedSpecOptions,spectrogramTimeStep?:number):Layer{
     this.assertOpen();validateStyle(style);if(style.shading!==undefined||style.wireframe!==undefined)throw new Error('Shading and wireframe require a surface');
     const layer:LayerSpec={id:this.allocateId('layer'),kind,data:{},style:structuredClone(style),visible:true,options:advancedOptions(kind,options),...(panelId!=='main'?{panelId}:{})};
-    this.updateAdvancedLayerData(layer,data,false,layer.options as AdvancedSpecOptions);this.spec.layers.push(layer);
+    this.updateAdvancedLayerData(layer,data,false,layer.options as AdvancedSpecOptions,spectrogramTimeStep);this.spec.layers.push(layer);
     if(kind==='spectrogram'){const s=layer.options as SpectrogramSpecOptions;this.streams.set(layer.id,{streamId:this.nextStreamId(),maxPoints:s.maxRows,nextSequence:s.sequenceEnd,revision:0,retained:s.sequenceEnd-s.sequenceStart,evicted:s.sequenceStart});}
     this.changed();return kind==='spectrogram'?new SpectrogramLayer(this,layer.id):new Layer(this,layer.id);
   }
@@ -582,9 +582,9 @@ export class Figure {
     if(Array.isArray(values)&&Array.isArray(values[0])&&(values.length!==ys.length||values.some(row=>!Array.isArray(row)||row.length!==xs.length)))throw new Error('Spectrogram values shape must equal (time.length, frequency.length)');
     if(z.length!==ys.length*xs.length)throw new Error('Spectrogram values shape must equal (time.length, frequency.length)');
     for(let i=0;i<ys.length;i++)if(!Number.isFinite(ys[i])||i&&ys[i]<=ys[i-1])throw new Error('Spectrogram time must be finite and strictly increasing');
-    validateSpectrogramCadence(ys);
+    const timeStep=validateSpectrogramCadence(ys);
     const skip=Math.max(0,ys.length-maxRows);canonical.sequenceStart=skip;canonical.sequenceEnd=ys.length;
-    return this.addAdvanced(panelId,'spectrogram',{x:xs,y:ys.slice(skip),z:z.slice(skip*xs.length)},style,canonical) as SpectrogramLayer;
+    return this.addAdvanced(panelId,'spectrogram',{x:xs,y:ys.slice(skip),z:z.slice(skip*xs.length)},style,canonical,timeStep) as SpectrogramLayer;
   }
   addEventTimeline(panelId:string,events:readonly TimelineEvent[],style:LayerStyle):Layer{
     if(!Array.isArray(events))throw new TypeError('Events must be an array');const lanes:string[]=[],labels:string[]=[],eventIds:string[]=[],x:number[]=[],y:number[]=[],end:number[]=[];
@@ -609,7 +609,7 @@ export class Figure {
   addTernary(panelId:string,a:Series,b:Series,c:Series,options:TernaryOptions):Layer{const {sum=1,normalize=false,tolerance=1e-6,labels=['A','B','C'],connect=false,...style}=options;return this.addAdvanced(panelId,'ternary',{a,b,c},style,{sum,normalize,tolerance,labels,connect});}
 
   /** Validate a complete candidate and own its arrays before committing any source or projection. */
-  private updateAdvancedLayerData(layer:LayerSpec,inputs:Record<string,unknown>,notify=true,options?:AdvancedSpecOptions):void{
+  private updateAdvancedLayerData(layer:LayerSpec,inputs:Record<string,unknown>,notify=true,options?:AdvancedSpecOptions,timeStep=layer.spectrogramTimeStep):void{
     this.assertOpen();this.assertMutableLayer(layer.id);
     if(!inputs||typeof inputs!=='object'||Array.isArray(inputs))throw new TypeError('Data must be an object');
     const candidate=structuredClone(layer),values=this.layerValues(layer),modified=Object.keys(inputs),creating=!this.spec.layers.some(l=>l.id===layer.id),draft=structuredClone(this.spec);
@@ -618,7 +618,12 @@ export class Figure {
       values[key]=flatten(input as Grid).slice() as NumericArray;
     }
     if(options)candidate.options=advancedOptions(layer.kind as AdvancedKind,options);
-    else if(layer.kind==='spectrogram'){const o=candidate.options as SpectrogramSpecOptions;o.sequenceStart=0;o.sequenceEnd=values.y.length;}
+    else if(layer.kind==='spectrogram'){
+      const o=candidate.options as SpectrogramSpecOptions;o.sequenceStart=0;o.sequenceEnd=values.y.length;
+      if(Object.hasOwn(inputs,'y'))timeStep=validateSpectrogramCadence(values.y);
+    }
+    if(timeStep!==undefined)candidate.spectrogramTimeStep=timeStep;
+    else delete candidate.spectrogramTimeStep;
     const panel=draft.panels?.find(p=>p.id===(layer.panelId??'main')),view=panel&&panel.id!=='main'?panel.view!:draft.view;
     const projection=layer.kind==='parallelCoordinates'?'parallel':layer.kind==='ternary'?'ternary':'cartesian';
     if(creating){
@@ -642,6 +647,7 @@ export class Figure {
     const released=Object.values(layer.data).filter(source=>!draft.layers.some(item=>Object.values(item.data).includes(source))),semantics=this.migrateSourceSemantics(layer.data,candidate.data,released);
     this.checkSourceBudget(writes,false,new Set(released));
     for(const [source,entry]of writes)this.registry.store.set(source,entry);Object.assign(layer,candidate);this.assignSourceSemantics(semantics);for(const source of released)this.registry.release(source);
+    if(timeStep===undefined)delete layer.spectrogramTimeStep;
     if(creating){const actual=this.panelView(layer.panelId??'main');actual.kind='2d';if(view.projection!==undefined)actual.projection=view.projection;}
     this.spec.protocolVersion=Math.max(this.spec.protocolVersion,ADVANCED_PROTOCOL_VERSION);
     if(layer.kind==='spectrogram'&&!options&&!creating){const o=layer.options as SpectrogramSpecOptions;this.rejectStreamWaiters(layer.id);this.streams.set(layer.id,{streamId:this.nextStreamId(),maxPoints:o.maxRows,nextSequence:o.sequenceEnd,revision:0,retained:values.y.length,evicted:o.sequenceStart});}
@@ -657,13 +663,14 @@ export class Figure {
       if(added.length!==addedTime.length*width||Array.isArray(values)&&Array.isArray(values[0])&&values.some(row=>!Array.isArray(row)||row.length!==width))throw new Error('Appended values must have shape (time.length, frequency.length)');
       if(addedTime.constructor!==current.y.constructor||added.constructor!==current.z.constructor)throw new TypeError('Spectrogram appends must preserve time/value dtypes');
       let previous=current.y.length?current.y[current.y.length-1]:-Infinity;for(const t of addedTime){if(!Number.isFinite(t)||t<=previous)throw new Error('Appended time must be finite and strictly increasing after the retained window');previous=t;}
-      validateSpectrogramCadence(addedTime,current.y);
+      const knownStep=layer.spectrogramTimeStep??(current.y.length>=2?current.y[1]-current.y[0]:undefined);
+      const timeStep=validateSpectrogramCadence(addedTime,knownStep,current.y.at(-1));
       if(!addedTime.length)return Promise.resolve();
       const old=this.streams.get(layerId),nextSequence=(old?.nextSequence??o.sequenceEnd)+addedTime.length,revision=(old?.revision??0)+1;if(!Number.isSafeInteger(nextSequence)||!Number.isSafeInteger(revision))throw new RangeError('Spectrogram sequence exceeds safe integer range');
       const retained=Math.min(o.maxRows,current.y.length+addedTime.length),skip=current.y.length+addedTime.length-retained,
         ys=new (current.y.constructor as {new(length:number):NumericArray})(retained),z=new (current.z.constructor as {new(length:number):NumericArray})(retained*width);
       for(let r=0;r<retained;r++){const source=r+skip,fromOld=source<current.y.length;ys[r]=fromOld?current.y[source]:addedTime[source-current.y.length];const offset=fromOld?source*width:(source-current.y.length)*width;z.set((fromOld?current.z:added).subarray(offset,offset+width),r*width);}
-      const nextOptions={...o,sequenceStart:nextSequence-retained,sequenceEnd:nextSequence};this.updateAdvancedLayerData(layer,{y:ys,z},false,nextOptions);
+      const nextOptions={...o,sequenceStart:nextSequence-retained,sequenceEnd:nextSequence};this.updateAdvancedLayerData(layer,{y:ys,z},false,nextOptions,timeStep);
       this.streams.set(layerId,{streamId:old?.streamId??this.nextStreamId(),maxPoints:o.maxRows,nextSequence,revision,retained,evicted:nextSequence-retained});this.changed(true);
       if(!rendered||!this.view)return Promise.resolve();const view=this.view;
       return new Promise<void>((resolve,reject)=>{const waiter={ids:new Set([layerId]),reject:(error:Error)=>reject(Object.assign(error,{accepted:true,revision}))};this.streamWaiters.add(waiter);void view.ready().then(()=>{if(this.streamWaiters.delete(waiter))resolve();},error=>{if(this.streamWaiters.delete(waiter))reject(Object.assign(error,{accepted:true,revision}));});});
@@ -691,7 +698,7 @@ export class Figure {
     this.assertOpen();const layer=this.spec.layers.find(item=>item.id===layerId);if(!layer)throw new Error('Layer has been removed');
     if(this.spec.slices?.some(slice=>slice.sourceLayerId===layerId))throw new Error('Remove dependent slices before removing their source surface');
     this.disableStreaming(layerId);this.unlinkLayer(layerId);
-    if(this.spec.observationGroups){this.spec.observationGroups=this.spec.observationGroups.filter(group=>!group.members.some(member=>member.layerId===layerId));if(!this.spec.observationGroups.length)delete this.spec.observationGroups;}
+    if(this.spec.observationGroups){this.spec.observationGroups=this.spec.observationGroups.filter(group=>!group.members.some(member=>member.layerId===layerId));detachReplacedObservationControllers(this,this.spec.observationGroups);if(!this.spec.observationGroups.length)delete this.spec.observationGroups;}
     if(this.spec.slices){this.spec.slices=this.spec.slices.filter(slice=>slice.targetLayerId!==layerId);if(!this.spec.slices.length)delete this.spec.slices;}
     this.spec.layers=this.spec.layers.filter(item=>item.id!==layerId);
     const released=Object.values(layer.data).filter(source=>!this.spec.layers.some(item=>Object.values(item.data).includes(source)));
@@ -741,12 +748,12 @@ export class Figure {
       if(layer.kind==='spectrogram'&&options.maxRows!==undefined&&options.maxRows!==(layer.options as SpectrogramSpecOptions).maxRows){raw.sequenceStart=0;raw.sequenceEnd=Math.min(this.registry.get(layer.data.y).values.length,options.maxRows as number);}
       const next=advancedOptions(layer.kind as AdvancedKind,raw);
       if(layer.kind==='parallelCoordinates'&&JSON.stringify((next as ParallelSpecOptions).axes.map(a=>a.key))!==JSON.stringify((layer.options as ParallelSpecOptions).axes.map(a=>a.key)))throw new Error('Parallel axis keys/order cannot change; replace the layer to reorder columns');
-      let data:Record<string,unknown>={};
+      let data:Record<string,unknown>={},timeStep=layer.spectrogramTimeStep;
       if(layer.kind==='spectrogram'){
         const previous=layer.options as SpectrogramSpecOptions,o=next as SpectrogramSpecOptions;
-        if(previous.maxRows!==o.maxRows){const v=this.layerValues(layer),skip=Math.max(0,v.y.length-o.maxRows);data={y:v.y.slice(skip),z:v.z.slice(skip*v.x.length)};o.sequenceStart=0;o.sequenceEnd=v.y.length-skip;}
+        if(previous.maxRows!==o.maxRows){const v=this.layerValues(layer),skip=Math.max(0,v.y.length-o.maxRows);timeStep=validateSpectrogramCadence(v.y,timeStep);data={y:v.y.slice(skip),z:v.z.slice(skip*v.x.length)};o.sequenceStart=0;o.sequenceEnd=v.y.length-skip;}
       }
-      this.updateAdvancedLayerData(layer,data,false,next);
+      this.updateAdvancedLayerData(layer,data,false,next,timeStep);
       if(layer.kind==='spectrogram'&&Object.keys(data).length){const o=next as SpectrogramSpecOptions;this.rejectStreamWaiters(layer.id);this.streams.set(layer.id,{streamId:this.nextStreamId(),maxPoints:o.maxRows,nextSequence:o.sequenceEnd,revision:0,retained:o.sequenceEnd,evicted:0});}
       this.changed();return;
     }
@@ -879,9 +886,9 @@ export class Figure {
       const entry:DataEntry={descriptor,values:values[key]};return [descriptor.id,streaming?streamEntry(entry,streaming.maxPoints):entry];
     }));
     for(const [targetId,derived]of sliceValues)for(const [id,entry]of this.prepareSliceEntries(this.spec.layers.find(item=>item.id===targetId)!,derived))entries.set(id,entry);
-    const released=Object.values(layer.data).filter(source=>!draft.layers.some(item=>Object.values(item.data).includes(source)));
+    const released=new Set(Object.values(layer.data).filter(source=>!draft.layers.some(item=>Object.values(item.data).includes(source))));
     const semantics=this.migrateSourceSemantics(layer.data,candidate.data,released);
-    this.checkSourceBudget(entries);
+    this.checkSourceBudget(entries,false,released);
     if(streaming)this.rejectStreamWaiters(layer.id);
     for(const [source,entry]of entries)this.registry.store.set(source,entry);
     Object.assign(layer,candidate);this.assignSourceSemantics(semantics);
@@ -999,6 +1006,7 @@ export class Figure {
   async resumeLive():Promise<void>{this.assertOpen();if(!this.view)throw streamError('NOT_READY','Mount the figure before resuming');await this.view.resumeLive();}
   getInspectionView(panelId='main'):ViewSpec{return this.view?.getInspectionView(panelId)??structuredClone(this.panelView(panelId));}
   getInspectionSnapshot():Snapshot{return this.view?.getInspectionSnapshot()??this.snapshot();}
+  [displayedFrame](){return this.view?.[displayedFrame]();}
   setInspectionSlice(targetLayerId:string,index:number):this{if(this.view)this.view.setInspectionSlice(targetLayerId,index);else this.setSliceIndex(targetLayerId,index);return this;}
   setInspectionView(panelId:string,patch:Partial<ViewSpec>):this{this.assertOpen();if(this.view)this.view.setInspectionView(panelId,patch);else this.setPanelView(panelId,patch);return this;}
   resetInspectionView(panelId?:string):this{this.assertOpen();if(this.view)this.view.resetInspectionView(panelId);return this;}
@@ -1035,6 +1043,7 @@ export class Figure {
     }}
     for(const [source,entry]of writes){this.registry.store.set(source,entry);this.observationOwnedSources.add(entry);}
     if(writes.size)this.view?.invalidateData();
+    detachReplacedObservationControllers(this,copy);
     if(copy.length)this.spec.observationGroups=copy;else delete this.spec.observationGroups;
     this.spec.protocolVersion=Math.max(this.spec.protocolVersion,ADVANCED_PROTOCOL_VERSION);this.invalidateObservation();this.changed();
   }
@@ -1111,6 +1120,7 @@ export class Figure {
       if(layerIds.has(layer.id))throw new Error('Duplicate layer id');layerIds.add(layer.id);
       if(!['line','line3d','scatter','scatter3d','heatmap','surface','hist','bar','boxplot','band',...ADVANCED_KINDS].includes(layer.kind))throw new Error('Unknown layer kind');
       if(typeof layer.visible!=='boolean')throw new TypeError('Layer visibility must be a boolean');
+      if(layer.spectrogramTimeStep!==undefined&&layer.kind!=='spectrogram')throw new Error('A spectrogram time cadence requires a spectrogram layer');
       if(layer.panelId!==undefined&&(typeof layer.panelId!=='string'||!layer.panelId))throw new TypeError('Layer panelId must be a nonempty string');
       const panel=panels.find(item=>item.id===(layer.panelId??'main'));if(!panel)throw new Error('Layer references an unknown panel');
       if((is3D(layer.kind)?'3d':'2d')!==panel.view.kind)throw new Error('Layer dimensionality does not match view');
@@ -1150,11 +1160,12 @@ export class Figure {
       this.registry.set(entry.descriptor.id,advancedSources.has(entry.descriptor.id)||groupedSources.has(entry.descriptor.id)?entry.values.slice() as NumericArray:entry.values,entry.descriptor.shape,entry.descriptor.version);
       if(groupedSources.has(entry.descriptor.id))this.observationOwnedSources.add(this.registry.get(entry.descriptor.id));
     }
+    detachReplacedObservationControllers(this);
     this.spec=spec;this.importedInspectionBaseline=importedInspectionBaseline;this.pendingLink=undefined;
     this.importedObservationBaseline=spec.observation?this.observationIdentity():undefined;
     this.notifiedLink='';this.view?.invalidateData();this.view?.clearInteraction();this.changed();
   }
-  close():void{if(this.closed)return;this.rejectStreamWaiters();this.streams.clear();this.view?.dispose();this.view=undefined;this.registry.clear();this.exportStore.dispose();this.listeners.clear();this.closed=true;}
+  close():void{if(this.closed)return;detachReplacedObservationControllers(this);this.rejectStreamWaiters();this.streams.clear();this.view?.dispose();this.view=undefined;this.registry.clear();this.exportStore.dispose();this.listeners.clear();this.closed=true;}
   private assertOpen():void{if(this.closed)throw new Error('Figure is closed');}
 }
 export function figure(options:FigureOptions={}):Figure{return new Figure(options);}

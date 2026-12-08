@@ -2,6 +2,7 @@
 import {afterEach,describe,expect,it,vi} from 'vitest';
 import {mountViewer} from '../../packages/core/src/viewer';
 import type {Figure} from '../../packages/core/src/figure';
+import {displayedFrame} from '../../packages/core/src/snapshot-store';
 import {toHTMLAsync} from '../../packages/core/src/html-export-async';
 
 vi.mock('../../packages/core/src/html-export-async',()=>({toHTMLAsync:vi.fn(async()=>'<html>observation</html>')}));
@@ -17,6 +18,8 @@ function fixture(){
     spec:{title:'Experiment',height:300,view,layers:[{id:'line',kind:'line',visible:true,data:{},style:{label:'Measurement'}}]},
     hasMountedView:()=>mounted,captureViews:()=>({view:{...view}}),getInspectionState:()=>({...state}),
     getInspectionSelection:()=>selected?structuredClone(selected):undefined,
+    [displayedFrame]:()=>({spec:state.mode==='frozen'?value.getInspectionSnapshot().figure:value.spec,
+      registry:(value as unknown as Figure).registry,statistics:new Map(),epoch:0}),
     diagnostics:()=>({backend:'WebGL2',worker:true,sourceBytes:48,streams:{line:{retained:3,evicted:0}}}),
     inspect:()=>[],
     on:(event:string,callback:(value:any)=>void)=>{if(!listeners.has(event))listeners.set(event,new Set());listeners.get(event)!.add(callback);return()=>listeners.get(event)!.delete(callback);},
@@ -265,6 +268,22 @@ describe('borrowed scientific viewer',()=>{
     mock.emit('selection',{kind:'density',layerId:'a',bounds:{x:[0,1],y:[0,1]},count:80});
     expect(viewer.element.querySelector('.vv-selection .vv-notice')!.textContent).toContain('No row preview');
     expect(viewer.element.querySelector('tbody')!.querySelectorAll('tr')).toHaveLength(0);
+    viewer.dispose();
+  });
+  it('shows displayed bin and box summaries for aggregate selections',()=>{
+    const {figure,mock}=fixture();
+    mock.spec.layers=[{id:'h',kind:'hist',visible:true,data:{samples:'s'},style:{}},{id:'b',kind:'boxplot',visible:true,data:{g0:'g'},style:{}}];
+    const frame=mock[displayedFrame]();
+    frame.statistics.set('h',{items:[{kind:'hist',index:0,binIndex:0,left:0,right:5,count:3,height:3}]});
+    frame.statistics.set('b',{items:[{kind:'boxplot',index:0,groupIndex:0,position:0,count:4,q1:2,median:3,q3:4,whiskerLow:1,whiskerHigh:5,outlierCount:0}]});
+    mock[displayedFrame]=()=>frame;
+    const viewer=mountViewer(figure,document.body);
+    mock.emit('selection',{kind:'bins',layerId:'h',indices:[0],count:1,truncated:false});
+    expect([...viewer.element.querySelectorAll('th')].map(cell=>cell.textContent)).toEqual(['Bin','Left edge','Right edge','Count','Height']);
+    expect([...viewer.element.querySelectorAll('tbody td')].map(cell=>cell.textContent)).toEqual(['0','0','5','3','3']);
+    mock.emit('selection',{kind:'boxes',layerId:'b',indices:[0],count:1,truncated:false});
+    expect(viewer.element.querySelector('thead')!.textContent).toContain('Median');
+    expect(viewer.element.querySelector('thead')!.textContent).not.toContain('Source index');
     viewer.dispose();
   });
 });

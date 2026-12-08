@@ -2,6 +2,8 @@ import {DataRegistry, chunkEntry} from './data';
 import type {DataEntry, NumericArray, ObservationRecord, Snapshot, StreamState} from './types';
 
 export const DEFAULT_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+// Core and the separately bundled viewer share this internal frame accessor.
+export const displayedFrame = Symbol.for('@vesora/core/displayed-frame');
 export interface SnapshotLease {
   snapshot: Snapshot;
   registry: DataRegistry;

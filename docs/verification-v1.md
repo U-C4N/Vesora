@@ -1,4 +1,4 @@
-# Bounded automatic verification for Vesora 1.1.0
+# Bounded automatic verification for Vesora 1.1.1
 
 Run `npm run verify:next`. This is one verification of this version, not a daily/nightly testing policy. Its default and maximum wall-clock budget is **600,000 milliseconds**, beginning before environment validation and including build/local packaging. A smaller budget is available with `-- --budget-ms NUMBER`.
 

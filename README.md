@@ -138,7 +138,9 @@ The shared viewer command bar holds the view actions, a status pill, and one Exp
 
 The sample card can take keyboard focus. It shows the layer, coordinates, the unit when one is declared, the source index, and the representation method when available. Revision, byte, and worker details stay in a collapsed Details disclosure. A theme change while frozen updates the chrome immediately and applies the plot theme when the view returns to live.
 
-Line, band, and spectrogram panels that share a linear or time x axis, and a single panel of those kinds, show an x-range strip under the plot. Dragging sets the x domain, and a double-click clears it. When axes share x, the cursor shows each line's nearest recorded sample from x inspection, with no interpolated value. A heatmap or spectrogram cell appears only when the event already includes cell indices. The selection table pages the event's indices, 20 rows at a time. Linked selection is still two scatters and one histogram.
+Line, band, and spectrogram panels that share a linear or time x axis, and a single panel of those kinds, show an x-range strip under the plot. Dragging sets the x domain, and a double-click clears it. Tab to the strip and press Up to zoom in, Down to zoom out, or Left and Right to pan. Home and End move the interval to either edge, and Escape restores the automatic x domain.
+
+When axes share x, the cursor shows each line's nearest recorded sample from x inspection, with no interpolated value. A heatmap or spectrogram cell appears only when the event already includes cell indices. The selection table pages the event's indices, 20 rows at a time. Linked selection is still two scatters and one histogram.
 
 Viridis and magma use the 256 Matplotlib 3.10.7 stops. Coolwarm is available. `colorMap` accepts under, over, and bad colors. Scatter interaction on worker-owned data replans from a spatial grid, and the first query may build that grid. Mutable caller buffers still scan. An unindexed point query records indices during the visibility pass. 3D picking builds its projected index in chunks and keeps a hit only when it passes the existing hit test.
 
@@ -212,21 +214,21 @@ export function LatencyCard() {
 
 For declarative line, bar and scatter cards, use `VesoraChart` with themes, formatting, legends, tooltips and loading states. React **18.3 and 19** are supported peer ranges. [React API](packages/react/README.md) · [Runnable React example](skills/vesora/scripts/example_react.tsx)
 
-## Install Vesora 1.1.0
+## Install Vesora 1.1.1
 
 The release targets `vesora` on PyPI and `@vesora/core` / `@vesora/react` on npm. Use the matching versions together:
 
 ```sh
-python -m pip install vesora==1.1.0
+python -m pip install vesora==1.1.1
 # For Jupyter notebooks:
-python -m pip install "vesora[notebook]==1.1.0"
+python -m pip install "vesora[notebook]==1.1.1"
 
-npm install @vesora/core@1.1.0
+npm install @vesora/core@1.1.1
 # For React applications:
-npm install @vesora/core@1.1.0 @vesora/react@1.1.0 react react-dom
+npm install @vesora/core@1.1.1 @vesora/react@1.1.1 react react-dom
 ```
 
-Check the [GitHub release](https://github.com/U-C4N/Vesora/releases/tag/v1.1.0) for publication status and downloadable archives. Registry publication is a separate step from this source tag. To build local review archives from this checkout:
+Check the [GitHub release](https://github.com/U-C4N/Vesora/releases/tag/v1.1.1) for publication status and downloadable archives. Registry publication is a separate step from this source tag. To build local review archives from this checkout:
 
 ```sh
 npm run build
@@ -234,14 +236,14 @@ python -m pip install "setuptools>=77" wheel
 npm run package:release -- --candidate
 ```
 
-The output is `dist/release-v1.1.0/`. These install commands use paths relative to the repository root; another application can point to the same archive files:
+The output is `dist/release-v1.1.1/`. These install commands use paths relative to the repository root; another application can point to the same archive files:
 
 ```sh
-npm install ./dist/release-v1.1.0/vesora-core-1.1.0.tgz ./dist/release-v1.1.0/vesora-react-1.1.0.tgz react react-dom
-python -m pip install ./dist/release-v1.1.0/vesora-1.1.0-py3-none-any.whl
+npm install ./dist/release-v1.1.1/vesora-core-1.1.1.tgz ./dist/release-v1.1.1/vesora-react-1.1.1.tgz react react-dom
+python -m pip install ./dist/release-v1.1.1/vesora-1.1.1-py3-none-any.whl
 ```
 
-The Python wheel includes matching renderer and desktop assets. For widgets, install the wheel with its `notebook` extra. [1.1.0 notes](docs/releases/v1.1.0.md) · [1.0.0 notes](docs/releases/v1.0.0.md)
+The Python wheel includes matching renderer and desktop assets. For widgets, install the wheel with its `notebook` extra. [1.1.1 notes](docs/releases/v1.1.1.md) · [1.1.0 notes](docs/releases/v1.1.0.md) · [1.0.0 notes](docs/releases/v1.0.0.md)
 
 ## Keep the data behind the view
 
@@ -288,4 +290,4 @@ Generic streaming covers numeric 2D line/scatter, with a separate bounded-row sp
 
 ## Find the details
 
-[Analysis API](docs/v1.md) · [Core API](docs/api.md) · [React API](packages/react/README.md) · [Architecture](docs/architecture.md) · [Image provenance](docs/assets/README.md) · [Release notes](docs/releases/v1.1.0.md) · [MIT license](LICENSE)
+[Analysis API](docs/v1.md) · [Core API](docs/api.md) · [React API](packages/react/README.md) · [Architecture](docs/architecture.md) · [Image provenance](docs/assets/README.md) · [Release notes](docs/releases/v1.1.1.md) · [MIT license](LICENSE)

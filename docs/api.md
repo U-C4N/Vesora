@@ -246,6 +246,14 @@ console.log(fig.inspect());
 
 JavaScript `setData({y: newValues})` and Python `set_data(y=new_values)` update only the supplied channels. Python also accepts `layer.set_data(x, y)` or `layer.set_data(x, y, z)` for 3D/grid data. When coordinate lengths change, all other channels and existing scalar colors must still match. Use these setters when changing data. `setVisible(false)` / `set_visible(False)` hides a layer; `remove()` releases the layer and its data references.
 
+In Python, an explicit `color=None` or `values=None` removes the scalar color channel. Omitting the keyword keeps the existing colors. Coordinate and color changes in one call take effect together.
+
+```python
+points = fig.scatter([0, 1], [2, 3], values=[10, 20])
+points.set_data(y=[4, 5])              # Keep both scalar colors.
+points.set_data(x=[7], y=[8], color=None)  # Replace coordinates and clear colors.
+```
+
 JavaScript `fig.setView({xScale: 'log', xDomain: [1, 1000], yLabel: 'Amplitude'})` and Python `fig.set_axes(xscale="log", xlim=(1, 1000), ylabel="Amplitude")` update the view. Logarithmic domain limits must be positive. All domains must be finite and strictly increasing. Nonpositive data on log axes is omitted and creates gaps in lines. NaN/infinite coordinates are omitted from scatter and break line segments.
 
 ## Interact with and inspect the view
@@ -436,6 +444,22 @@ fig.save_html("statistics.html")
 
 Use `layer.set_data(samples=new_samples)` / `layer.setData({samples: newSamples})`. Use `set_options(bins=..., range=None, ...)` / `setOptions({bins: ..., range: null, ...})` for calculation options. Automatic range updates with data; explicit edges stay fixed.
 
+Shift-drag intersects the displayed bin rectangles. The `bins` event reports the number of selected bins and includes up to 10,000 bin indices. The viewer displays their edges, counts and heights. For a histogram in a stable-ID observation group, `selectBounds` / `select_bounds` and pointer brushing select all finite source samples in those bins. Density and cumulative modes affect the displayed height used by the brush. Each bin contributes the samples in its own interval, including the upper edge of the last bin. Query the observation group to page through the complete selected sample IDs.
+
+```js
+import {figure, linkObservations} from '@vesora/core/runtime';
+
+const fig = figure();
+const histogram = fig.hist([9, 1, 5, 10], {bins: [0, 5, 10]});
+const group = linkObservations(fig, {
+  datasetId: 'measurements',
+  rowIds: ['a', 'b', 'c', 'd'],
+  members: [{layer: histogram}],
+});
+group.selectBounds(histogram.id, {x: [6, 7], y: [0.5, 1]});
+group.query().ids; // ['a', 'c', 'd'] from the bin [5, 10]
+```
+
 ### Group or stack bars
 
 `bar(x, values, bottom=0, bar_width=0.8, **style)` and `barh(y, values, left=0, bar_width=0.8, **style)` accept numeric positions or string categories. JavaScript uses `{bottom, barWidth}` or `{left, barWidth}`. Baselines can be finite scalars or equal-length arrays. Values must be numeric; non-finite values omit their bar without removing the category.
@@ -474,7 +498,7 @@ Numeric viewport limits and annotation coordinates refer to ordinal slots (0, 1,
 
 Histograms and boxplots require linear 2D axes. Bars permit linear or time positions with a linear value axis; bar widths use position units, including milliseconds. Statistical layers and categorical scenes use protocol 3 unless newer features promote them: links require protocol 4 and presentation/time require protocol 5. Existing scenes remain readable. Invalid data/options updates leave the previous valid scene intact.
 
-Hover displays bar values/baselines, histogram bin edges/counts/displayed heights, or box quartiles/whiskers/outliers. Rectangle selection emits `kind: 'bars' | 'bins' | 'boxes'`, with layer/panel IDs, selected row/bin/group `indices`, `count`, and `truncated` (at most 10,000 returned indices). Bin/group indices are not raw sample indices. Selecting a box means selecting a group, not filtering its raw samples. Histogram/bin selection remains independent; linked highlighting begins in a scatter of an explicit selection link.
+Hover displays bar values/baselines, histogram bin edges/counts/displayed heights, or box quartiles/whiskers/outliers. Rectangle selection emits `kind: 'bars' | 'bins' | 'boxes'`, with layer/panel IDs, selected row/bin/group `indices`, `count`, and `truncated` (at most 10,000 returned indices). The boxplot table shows one summary per selected group. A stable-ID observation group maps brushed histogram bins to sample IDs as shown above. For a scatter–scatter–histogram link created with `linkSelection`, the scatter brush determines the cohort highlighted in the histogram.
 
 The inspector's `total` counts source values; `valid` counts finite values, `omitted` counts non-finite values, and `rangeExcluded` counts histogram samples outside the range. `rendered` counts intersecting bars/bins/groups, not GPU triangles. `visible` for histograms/boxes counts samples in intersecting bins/groups, **not** a raw point-in-viewport query; `method` states this distinction. Summary exactness is independent of viewport clipping.
 
